@@ -3,7 +3,7 @@ name = "cubby-setup"
 # 版本号**跟随主程序**（cubby-gpui）：产物名 `Cubby-<version>-Setup.exe`，
 # 和标题栏 / 设置里显示的版本一致，用户一眼能对上（用户 2026-12-03）。
 # 不要另起一套修订号 —— 以前那样会和主程序错开（比如安装包 0.1.142 装的是 0.1.184）。
-version = "0.1.329"
+version = "0.1.330"
 edition = "2021"
 license.workspace = true
 

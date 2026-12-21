@@ -20089,10 +20089,27 @@ impl Root {
                 );
                 content = content.child(
                     self.settings_block("浏览器扩展安装")
-                        .child(self.settings_row("扩展状态").child(
+                        .child(self.settings_row("Microsoft Edge").child(
+                            self.button("ext-store-edge", "从 Edge 商店安装").on_click(cx.listener(|s, _, _, cx| {
+                                match extension::open_edge_store() {
+                                    Ok(()) => {
+                                        s.status = tr("请在 Edge 商店中点击「获取」").to_owned();
+                                        s.status_bad = false;
+                                    }
+                                    Err(err) => {
+                                        s.status = format!("{} · {err}", tr("无法打开 Edge 商店"));
+                                        s.status_bad = true;
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                        ))
+                        .child(div().text_size(px(11.)).text_color(rgb(pal.weak))
+                            .child(tr("商店页面暂不可用时，可使用下方的手动安装。").to_owned()))
+                        .child(self.settings_row("手动安装").child(
                             div().text_size(px(12.0)).text_color(rgb(pal.weak)).child(match self.extension_dir.as_ref() {
-                                Some(dir) => format!("已安装到 {}", backend::win32_path(dir).display()),
-                                None => "未安装到本机（点下面的「安装到本机」准备扩展文件）".to_string(),
+                                Some(dir) => format!("{}", backend::win32_path(dir).display()),
+                                None => tr("尚未准备本地扩展文件").to_owned(),
                             }),
                         ))
                         .child(
@@ -20130,7 +20147,7 @@ impl Root {
                                 }))),
                         )
                         .child(div().mt(px(4.)).text_size(px(11.0)).text_color(rgb(pal.weak)).child(
-                            "浏览器不允许第三方静默安装扩展，所以这一步只负责把扩展摆到固定目录并打开扩展页；你在扩展页点一次「加载解压缩的扩展」并选中上面的目录即可。",
+                            tr("手动安装时，在 Edge 或 Chrome 扩展页开启开发人员模式，加载解压缩的扩展并选择上面的目录。").to_owned(),
                         )),
                 );
                 content = content.child(

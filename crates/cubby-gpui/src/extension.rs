@@ -134,7 +134,7 @@ impl Browser {
     /// Safari：没有扩展管理页 URL，只能开 Safari 的「设置 → 扩展」。
     pub fn launch_target(self) -> Option<(PathBuf, String)> {
         match self {
-            Browser::Edge => edge_or_chrome_exe().map(|exe| (exe, "edge://extensions".to_string())),
+            Browser::Edge => edge_exe().map(|exe| (exe, self.extensions_url().to_owned())),
             Browser::Chrome => chrome_exe().map(|exe| (exe, "chrome://extensions".to_string())),
             Browser::Firefox => firefox_exe().map(|exe| (exe, "about:addons".to_string())),
             Browser::Safari => None,
@@ -199,11 +199,6 @@ fn firefox_exe() -> Option<PathBuf> {
     .filter(|path| path.is_file())
 }
 
-/// 优先用 Edge（Windows 自带，命中率最高）。
-fn edge_or_chrome_exe() -> Option<PathBuf> {
-    edge_exe().or_else(chrome_exe)
-}
-
 /// 扫一遍本机装了哪些浏览器。
 pub fn detect_browsers() -> Vec<Browser> {
     let mut list = Vec::new();
@@ -220,6 +215,19 @@ pub fn detect_browsers() -> Vec<Browser> {
     // 让「Safari」这一项在设置页始终可见（引导文案会说明 macOS 步骤）。
     list.push(Browser::Safari);
     list
+}
+
+// Edge Add-ons uses the CRX ID, not the Partner Center product GUID.
+pub const EDGE_ADDON_URL: &str =
+    "https://microsoftedge.microsoft.com/addons/detail/kkadjkjhodahlpoadaenefkmafooabdb";
+
+pub fn open_edge_store() -> Result<(), String> {
+    let exe = edge_exe().ok_or_else(|| "未找到 Microsoft Edge".to_string())?;
+    std::process::Command::new(exe)
+        .arg(EDGE_ADDON_URL)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Microsoft Edge · {e}"))
 }
 
 /// 打开某个浏览器的扩展管理页。
@@ -283,6 +291,9 @@ mod tests {
 
     #[test]
     fn extension_urls_are_correct() {
+        let id = EDGE_ADDON_URL.strip_prefix("https://microsoftedge.microsoft.com/addons/detail/").unwrap();
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|c| (b'a'..=b'p').contains(&c)));
         assert_eq!(Browser::Edge.extensions_url(), "edge://extensions");
         assert_eq!(Browser::Chrome.extensions_url(), "chrome://extensions");
         assert_eq!(Browser::Firefox.extensions_url(), "about:addons");
