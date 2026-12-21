@@ -1,0 +1,11 @@
+[package]
+name = "serpent-lut"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "LUT（.cube）解析与套用：把内置参考图刷上 LUT，用来看调色变化"
+
+[dependencies]
+image.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,29 @@
+# 统一换行：仓库内用 LF，避免 Windows/其它平台协作时整文件 diff
+* text=auto eol=lf
+
+# 批处理必须 CRLF，且**不能**被上面的 eol=lf 改掉：
+# cmd.exe 解析 LF 换行的 .bat/.cmd 会出怪问题（跨行 if 块被拆散，
+# 直接报 "'包' is not recognized as an internal or external command"）。
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# 二进制文件不做换行转换
+*.exe binary
+*.dll binary
+*.lib binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.zip binary
+*.7z binary
+*.wasm binary
+*.mp4 binary
+*.woff2 binary
+
+# 锁文件按文本处理（便于 review 依赖变更）
+Cargo.lock text eol=lf
+
+*.hdr binary

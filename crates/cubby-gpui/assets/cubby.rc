@@ -1,0 +1,3 @@
+// exe 的图标资源：编号 1。资源管理器里的文件图标、任务栏 / Alt+Tab 都取这一份。
+// `build.rs` 用 mingw 的 windres 把它编成 COFF 对象再交给链接器。
+1 ICON "cubby.ico"

@@ -1,0 +1,19 @@
+[package]
+name = "serpent-thumb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serpent-core.workspace = true
+serpent-media.workspace = true
+image.workspace = true
+thiserror.workspace = true
+flate2 = "1"
+# 相机 RAW 的**原生解码**（解出传感器马赛克数据，自己做去马赛克 + 白平衡 + 色彩矩阵）。
+# 纯 Rust，不依赖 LibRaw / dcraw / OIIO，单文件 exe 里能直接跑。
+# 注意：它是 LGPL-2.1（不是 MIT），随 exe 静态链接时要遵守其条款。
+rawloader = "0.37"
+
+[dev-dependencies]
+tempfile = "3"

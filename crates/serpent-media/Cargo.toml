@@ -1,0 +1,17 @@
+[package]
+name = "serpent-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "FFmpeg 外挂层：视频抽帧、音频波形、媒体元数据探测"
+
+[dependencies]
+serpent-core.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+tempfile = "3"

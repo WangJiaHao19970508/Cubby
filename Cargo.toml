@@ -1,0 +1,111 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/serpent-core",
+    "crates/serpent-db",
+    "crates/serpent-scan",
+    "crates/serpent-thumb",
+    "crates/serpent-media",
+    "crates/serpent-import",
+    "crates/serpent-model",
+    "crates/serpent-lut",
+    "crates/serpent-cli",
+    "crates/cubby-gpui",
+    "crates/cubby-setup",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+# gpu-allocator 的 `windows` 依赖写的是 `>=0.53, <=0.62` 这种跨大版本区间，
+# 而 wgpu-hal 要 >=0.62。gpui 又钉死了 windows 0.61，cargo 于是把 gpu-allocator
+# 也统一到 0.61 —— 两个 windows 版本的类型在 `CreatePlacedResource` 上撞车，
+# wgpu-hal 直接编不过。这里用本地副本把它的 windows 区间收紧到 0.62：
+# 只改了 Cargo.toml，源码一行没动（它本来就兼容 0.62）。
+[patch.crates-io]
+gpu-allocator = { path = "vendor/gpu-allocator" }
+
+[workspace.dependencies]
+serpent-core = { path = "crates/serpent-core" }
+serpent-db = { path = "crates/serpent-db" }
+serpent-scan = { path = "crates/serpent-scan" }
+serpent-thumb = { path = "crates/serpent-thumb" }
+serpent-media = { path = "crates/serpent-media" }
+serpent-import = { path = "crates/serpent-import" }
+serpent-model = { path = "crates/serpent-model" }
+serpent-lut = { path = "crates/serpent-lut" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+walkdir = "2"
+blake3 = "1"
+# 插件包校验：清单里写的是 sha256（通用格式，`sha256sum` 和 GitHub 生态都对得上），
+# 纯 Rust 实现，mingw 下没有 C 依赖。
+sha2 = "0.10"
+rayon = "1"
+clap = { version = "4", features = ["derive"] }
+# 刻意不启用 avif：`image` 的 avif 特性只带编码器（ravif），没有解码器，
+# 开启只是白拖编译时间。AVIF 解码改走 FFmpeg 外挂路径（见 serpent-thumb）。
+image = { version = "0.25", default-features = false, features = [
+    "jpeg", "png", "gif", "webp", "bmp", "tiff", "ico", "tga", "pnm", "hdr", "exr", "ff", "dds", "qoi",
+] }
+
+# 目标是交付单个可执行文件：剥离符号、开 LTO、单代码生成单元。
+# debug 构建下缩略图解码慢一个数量级（首轮实测 16 张图 10.4s），
+# 发布构建才是日常使用的形态。
+[profile.release]
+opt-level = 3
+lto = "thin"
+# 保持 1：这台机器上只要触发依赖重编就会出现 `.rcgu.o` 删不掉（os error 5）。
+# 改动这个值会让整个 target 目录的依赖指纹失效、被迫全量重编，进而卡死。
+# 需要多核加速时用命令行临时覆盖：`cargo rustc -- -C codegen-units=8`。
+codegen-units = 1
+strip = true
+# 必须是 unwind：代码里有 6 处靠 `catch_unwind` 把解码器 panic（畸形图片、越界下标）
+# 转成「文件可能损坏」的错误提示（preview.rs / media_viewer.rs / main.rs / pbr_panel.rs）。
+# abort 策略下 panic 不展开、`catch_unwind` 捕不到 —— 一个坏文件就能直接杀掉整个应用，
+# 丢掉用户未保存的状态。unwind 的代价只是每次 panic 多一次栈展开（微秒级），
+# 对「天天要解码不可信文件」的素材管理器来说完全值得。
+panic = "unwind"
+
+# 迭代专用：优化等级和 release 一样（opt-level 3，运行速度可用于验收），
+# 但不跑 LTO、代码生成单元开到 16——24 核能吃满。
+#
+# 为什么另开一个 profile 而不是改 release 的 codegen-units：
+# 上面那段注释说得很清楚，改 release 的 CU 会让**整个** target 的指纹失效、
+# 被迫全量重编。新 profile 有自己的产物目录（`target/<triple>/release-fast/`），
+# 两边互不影响，随便切。
+#
+# 用法（日常改完代码要用它跑一跑）：
+#   cargo build --profile release-fast -p cubby-gpui
+#   cargo run   --profile release-fast -p cubby-gpui
+# 交付/打包仍然用 `--release`（见 tools/package.ps1）。
+#
+# 实测（本机 24 核，改一行 main.rs 后单 crate 重编）：
+#   --release       333s
+#   --release-fast  见 `cargo build --profile release-fast` 的实测值
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+# 不剥符号：省掉一次全量重写 46MB 产物的时间，产物更大但不影响运行。
+strip = false
+
+# 增量编译曾经在这台机器上偶发 ICE（mingw + 含中文的源码路径，`serpent-import`
+# 稳定复现）。rustc 1.98.1 上复测已不再复现，所以重新打开——它对
+# `cargo build` / `cargo test` 的第二次起改动是数量级的差别。
+# 万一哪天又冒出 "the compiler unexpectedly panicked"，临时 `CARGO_INCREMENTAL=0`
+# 或者把这里改回 false 即可，不需要动别的。
+[profile.dev]
+incremental = true
+# 只要行号级调试信息：完整 debuginfo 让 codegen / 链接都慢一大截，
+# 而排查界面的问题基本只需要行号。
+debug = 1
+
+# test 从 dev 继承（incremental / debug 都跟着），不再单独覆盖。

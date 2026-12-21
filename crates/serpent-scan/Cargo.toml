@@ -1,0 +1,16 @@
+[package]
+name = "serpent-scan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serpent-core.workspace = true
+walkdir.workspace = true
+blake3.workspace = true
+rayon.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

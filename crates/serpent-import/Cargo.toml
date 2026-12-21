@@ -1,0 +1,26 @@
+[package]
+name = "serpent-import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "外部资源库迁移：Eagle 文件夹库与 Billfish 库导入"
+
+[dependencies]
+serpent-core.workspace = true
+serpent-db.workspace = true
+serpent-thumb.workspace = true
+serpent-scan.workspace = true
+serpent-media.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+url = "2"
+walkdir.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+# `.eaglepack` 就是 ZIP：解包后摆成库目录，复用 eagle 读取器。
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"

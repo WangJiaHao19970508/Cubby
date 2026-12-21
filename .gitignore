@@ -1,0 +1,33 @@
+# Rust 构建产物
+/target
+# dist/ 里 exe 是产物，但 README 会被打进安装包 —— 必须跟踪，否则改完没历史
+/dist/*
+!/dist/README.md
+*.exe
+*.pdb
+*.ilk
+*.exp
+
+# 本地备份与日志：体积大，不入库
+/build-logs/
+/snapshots/
+
+# 调试临时产物：保留脚本，忽略截图
+/.workbuddy/*.png
+/.workbuddy/*.jpg
+
+# 手工备份
+*.bak
+*.bak-virus
+*.orig
+
+# 根目录的构建/调试日志与探针截图，不入库
+/*.log
+/.workbuddy/icon/
+
+.workbuddy/
+.env*
+*.dll
+*.ttf
+*.db
+*.sqlite*

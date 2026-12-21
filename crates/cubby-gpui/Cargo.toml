@@ -1,0 +1,75 @@
+[package]
+name = "cubby-gpui"
+# 显式版本：GPUI 线独立迭代，标题栏的 vX.Y.Z 就是「你有没有在用新构建」的直观标记。
+# 不要改回 version.workspace（那会被 egui 版锁住，用户看不出 GPUI 是否更新）。
+version = "0.1.329"
+edition = "2024"
+license.workspace = true
+
+[dependencies]
+gpui = "=0.2.2"
+# 模型预览的 GPU 光栅化走 WebGPU（wgpu）：Windows 用 DX12 后端，将来换平台只换后端，
+# 不绑 D3D，更不用 OpenGL（gles 特性刻意不开）。
+wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
+pollster = "0.4"
+raw-window-handle = "0.6"
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+# 浮点图预览边解边缩：`image` 只能整张解成 f32（8K EXR 起步 500 MB），
+# 这里直接用 `exr` 的通道访客按块流式读（版本跟 image 里的那份一致，不重复编译）。
+exr = "1.74"
+serpent-core.workspace = true
+serpent-thumb.workspace = true
+serpent-media.workspace = true
+serpent-import.workspace = true
+blake3.workspace = true
+rodio = { version = "0.20", default-features = false }
+chrono.workspace = true
+serpent-model.workspace = true
+serpent-lut.workspace = true
+resvg = "0.45"
+ab_glyph = "0.2.32"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+encoding_rs = "0.8"
+# 批量重命名的正则替换（和 egui 版 rename.rs 同一套语义）。
+regex = "1"
+# 文件夹图标的离屏光栅化：真高斯模糊 + 真渐变（矢量路径做不到模糊）。
+tiny-skia = "0.11"
+
+[target.'cfg(windows)'.dependencies]
+# Windows 上只开 DX12 后端（GPU，非 OpenGL）。
+wgpu = { version = "30", default-features = false, features = ["dx12"] }
+windows = { version = "0.62", features = [
+    "Foundation", "Data_Pdf", "Storage", "Storage_Streams",
+    "Win32_Foundation", "Win32_System_Com", "Win32_System_WinRT",
+    "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_Graphics_Gdi",
+    # 缩略图修复：查 HKCR\.<ext>\ShellEx\ThumbnailHandler 判断外壳扩展有没有注册。
+    "Win32_System_Registry",
+    "Win32_Graphics_Imaging",
+    "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging",
+    # 拖出窗口 / 复制到剪贴板：OLE 的 DoDragDrop、IDropSource、OleSetClipboard
+    # （和 egui 版共用 `cubby/src/shelldnd.rs`，同一条 CF_HDROP 数据对象）。
+    # StructuredStorage 是 STGMEDIUM 的门控，SystemServices 是
+    # IDropSource::QueryContinueDrag 的按键标志类型。
+    "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Com_StructuredStorage",
+    # 交给 OLE 之前要放掉 GPUI 按下时抢走的鼠标捕获。
+    "Win32_UI_Input_KeyboardAndMouse",
+    # 目录监视：ReadDirectoryChangesW + OVERLAPPED + stop 事件。
+    "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading",
+    # 浏览器抓取：本地 HTTP 接收后，用系统自带的 WinHTTP 下载图片 / 音视频。
+    "Win32_Networking_WinHttp",
+] }
+# `#[implement(IDropSource)]` 生成的代码里写的是 `::windows_core::…`，
+# 所以 windows-core 必须在本 crate 的依赖里（不能只靠 windows 转发）。
+windows-core = "0.62"
+
+[dev-dependencies]
+tempfile = "3"
+
+[dependencies.smallvec]
+version = "1"
+
+[dependencies.unicode-segmentation]
+version = "1"

@@ -1,0 +1,31 @@
+[package]
+name = "cubby-setup"
+# 版本号**跟随主程序**（cubby-gpui）：产物名 `Cubby-<version>-Setup.exe`，
+# 和标题栏 / 设置里显示的版本一致，用户一眼能对上（用户 2026-12-03）。
+# 不要另起一套修订号 —— 以前那样会和主程序错开（比如安装包 0.1.142 装的是 0.1.184）。
+version = "0.1.329"
+edition = "2021"
+license.workspace = true
+
+[dependencies]
+# payload 只是整体 deflate 压缩的一段字节，运行时流式解。
+flate2 = "1"
+# 安装界面跟 Cubby 本体同一套 GPUI 控件（原生浅色配色）。
+gpui = "=0.2.2"
+# 路径输入框沿用 cubby-gpui 的 TextInput（UTF-16 / 输入法边界那套）。
+unicode-segmentation = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+# 打包时把 dist/cubby-gpui.exe 压进 exe（46MB → ~18MB）。
+flate2 = "1"

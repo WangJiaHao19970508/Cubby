@@ -1,0 +1,23 @@
+[package]
+name = "serpent-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Cubby 的三维模型层：OBJ/STL/glTF/GLB/FBX 读成带法线/UV/材质的网格，CPU 光栅出图，HDRI 环境光。"
+build = "build.rs"
+
+[dependencies]
+# 图片解码（贴图 / HDRI 的 .hdr 解码都走它）。
+image.workspace = true
+# glTF / GLB 模型。
+gltf = "1.4"
+
+[build-dependencies]
+# 编译 vendored 的 ufbx.c 与桥接 C 文件（走 gcc）。
+cc = "1"
+
+[dev-dependencies]
+# 集成测试里直接检查渲染出的像素。
+image.workspace = true
+tempfile = "3"

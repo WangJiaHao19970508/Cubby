@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cubby 网页抓取</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="head">
+    <div class="brand">
+      <span class="logo">⬇</span>
+      <span class="title">Cubby 网页抓取</span>
+    </div>
+    <button id="panel" class="ghost" type="button" title="在网页里打开抓取面板（快捷键 Alt+S）">页面面板</button>
+    <button id="rescan" class="ghost" type="button" title="重新扫描当前页面">重新扫描</button>
+  </header>
+
+  <div id="conn" class="conn">
+    <span id="dot" class="dot"></span>
+    <span id="conn-text">正在连接 Cubby…</span>
+  </div>
+
+  <div id="tabs" class="tabs"></div>
+
+  <div class="tools">
+    <label class="check"><input type="checkbox" id="all" checked> 全选</label>
+    <span id="sel" class="sel"></span>
+  </div>
+
+  <div id="list" class="list">
+    <div class="empty">正在扫描当前页面…</div>
+  </div>
+
+  <div id="msg" class="msg"></div>
+
+  <div class="foot">
+    <button id="save" class="save" type="button" disabled>保存所选</button>
+  </div>
+
+  <details class="settings">
+    <summary>设置与说明</summary>
+    <div class="settings-row">
+      <label>端口 <input id="port" type="number" min="1024" max="65535" step="1"></label>
+      <button id="save-port" class="ghost" type="button">保存端口</button>
+    </div>
+    <label class="check block"><input type="checkbox" id="hover" checked> 鼠标悬停在图片 / 视频 / SVG 上时显示「保存到 Cubby」按钮</label>
+    <p class="hint">Cubby 启动后会在 <code>127.0.0.1:41596</code> 监听，抓取的素材保存到收藏夹的「下载」分类里。网页上右键任意素材 →「保存到 Cubby」即可一键抓取；按 <code>Alt</code>+<code>S</code> 可在网页里打开批量抓取面板。</p>
+  </details>
+
+  <script src="popup.js"></script>
+</body>
+</html>
