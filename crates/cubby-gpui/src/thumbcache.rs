@@ -23,6 +23,10 @@ pub fn id(path: &std::path::Path, lut_token: u64) -> String {
         // 0.1.228 起资源卡片的模型缩略图是透明背景；不能让旧的浅灰底缓存继续命中。
         "model-transparent-v1".hash(&mut hash);
     }
+    if path.extension().map(|e| e.eq_ignore_ascii_case("sbsar")).unwrap_or(false) {
+        // 0.1.341 起 .sbsar 直接用本机 Substance 引擎烘焙并渲染材质球，不再拿周边同名图片凑数。
+        "sbsar-engine-ball-v1".hash(&mut hash);
+    }
     if is_texture(path) {
         // 0.1.245 起 `.tx` 解码失败时先按魔数用 image crate 解（此前直接退 FFmpeg，
         // 解出来是纯黑）。缓存键只含路径+大小+mtime，文件没变就会一直命中旧的黑图，

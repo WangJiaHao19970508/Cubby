@@ -13,7 +13,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
         mpsc::{channel, Receiver},
         Arc,
     },
@@ -167,6 +166,7 @@ impl Ratio {
 /// 可选帧率（只对序列有意义；视频沿用源帧率）。
 pub const FPS_CHOICES: [u32; 11] = [1, 2, 4, 6, 8, 12, 15, 24, 25, 30, 60];
 
+#[derive(Clone)]
 pub struct Draft {
     /// 序列的全部帧；视频导出时就是 `vec![源文件]`。
     pub frames: Vec<PathBuf>,
@@ -258,13 +258,225 @@ pub enum Event {
     Finished(Result<PathBuf, String>),
 }
 
-/// 起一个转码任务。`cancel` 置位就杀 ffmpeg、删掉半截临时文件。
-pub fn spawn(draft: &Draft, cancel: Arc<AtomicBool>) -> Receiver<Event> {
+/// 导出视频可选中的一个来源：单个视频文件或一个图片序列。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VideoSource {
+    Video(PathBuf),
+    Sequence { frames: Vec<PathBuf>, source: PathBuf },
+}
+impl VideoSource {
+    pub fn source_path(&self) -> &Path {
+        match self {
+            Self::Video(p) => p,
+            Self::Sequence { source, .. } => source,
+        }
+    }
+    pub fn is_sequence(&self) -> bool {
+        matches!(self, Self::Sequence { .. })
+    }
+}
+
+/// 「导出视频…」的选项草稿：一个或多个视频 / 序列共用同一组参数，确认后依次串行导出。
+pub struct VideoBatch {
+    pub sources: Vec<VideoSource>,
+    pub container: Container,
+    pub codec: Codec,
+    pub scale: Scale,
+    pub ratio: Ratio,
+    pub fps: u32,
+}
+impl VideoBatch {
+    pub fn new(sources: Vec<VideoSource>) -> Self {
+        Self {
+            sources,
+            container: Container::Mp4,
+            codec: Codec::H264,
+            scale: Scale::Source,
+            ratio: Ratio::Full,
+            fps: 24,
+        }
+    }
+    pub fn set_container(&mut self, container: Container) {
+        self.container = container;
+        if self.codec.alpha() && !container.supports_alpha() {
+            self.codec = Codec::H264;
+        }
+    }
+    /// 整批全是序列时显示帧率选项（含普通视频时帧率沿用各源）。
+    pub fn all_sequences(&self) -> bool {
+        !self.sources.is_empty() && self.sources.iter().all(VideoSource::is_sequence)
+    }
+    pub fn single_draft(&self, src: &VideoSource) -> Draft {
+        match src {
+            VideoSource::Video(p) => Draft {
+                frames: vec![p.clone()],
+                is_sequence: false,
+                source: p.clone(),
+                container: self.container,
+                codec: self.codec,
+                scale: self.scale,
+                ratio: self.ratio,
+                fps: self.fps,
+            },
+            VideoSource::Sequence { frames, source } => Draft {
+                frames: frames.clone(),
+                is_sequence: true,
+                source: source.clone(),
+                container: self.container,
+                codec: self.codec,
+                scale: self.scale,
+                ratio: self.ratio,
+                fps: self.fps,
+            },
+        }
+    }
+    pub fn drafts(&self) -> Vec<Draft> {
+        self.sources.iter().map(|s| self.single_draft(s)).collect()
+    }
+    pub fn output_for(&self, src: &VideoSource) -> PathBuf {
+        self.single_draft(src).output()
+    }
+    pub fn output_preview(&self) -> String {
+        let Some(first) = self.sources.first() else { return String::new() };
+        let name = self
+            .output_for(first)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if self.sources.len() > 1 {
+            format!("{name} 等 {} 个", self.sources.len())
+        } else {
+            name
+        }
+    }
+    pub fn summary(&self) -> String {
+        if self.sources.len() == 1 {
+            if let Some(first) = self.sources.first() {
+                return self.single_draft(first).summary();
+            }
+        }
+        let mut tail = format!("{} / {} / {}", self.container.label(), self.codec.label(), self.scale.label());
+        if self.ratio.factor() < 1.0 {
+            tail.push_str(&format!(" / {}", self.ratio.label()));
+        }
+        format!("{} 个视频依次导出 → {tail}", self.sources.len())
+    }
+}
+
+pub enum BatchEvent {
+    /// 整批总进度（0..1）+ 当前第几个 / 人话进度。
+    Progress(f32, String),
+    Finished(BatchReport),
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct BatchReport {
+    pub exported: Vec<PathBuf>,
+    pub failed: Vec<String>,
+    pub cancelled: bool,
+}
+impl BatchReport {
+    pub fn ok(&self) -> bool {
+        !self.cancelled && self.failed.is_empty()
+    }
+    pub fn status_text(&self) -> String {
+        if self.cancelled {
+            return if self.exported.is_empty() {
+                "已取消导出".to_string()
+            } else {
+                format!("已取消导出（已完成 {} 个）", self.exported.len())
+            };
+        }
+        if self.failed.is_empty() {
+            return if self.exported.len() == 1 {
+                format!("已导出 {}", self.exported[0].display())
+            } else {
+                format!("批量导出完成：已依次输出 {} 个视频", self.exported.len())
+            };
+        }
+        let first = self.failed.first().map(|s| s.chars().take(90).collect::<String>()).unwrap_or_default();
+        format!(
+            "批量导出结束：成功 {} 个，失败 {} 个（{first}）",
+            self.exported.len(),
+            self.failed.len()
+        )
+    }
+}
+
+/// 串行依次跑一批转码草稿：`run_one` 注入方便纯逻辑测试；生产里就是跑 ffmpeg。
+/// 单个失败记进 `failed` 继续下一个；用户取消立刻停，不再跑后面的。
+pub fn run_batch_with<F>(
+    drafts: &[Draft],
+    cancel: &Arc<crate::control::Control>,
+    mut run_one: F,
+    send: &dyn Fn(BatchEvent),
+) -> BatchReport
+where
+    F: FnMut(&Draft, &Arc<crate::control::Control>, &dyn Fn(f32, String)) -> Result<PathBuf, String>,
+{
+    let total = drafts.len().max(1);
+    let mut report = BatchReport::default();
+    for (index, draft) in drafts.iter().enumerate() {
+        // `wait` 兼顾暂停（暂停时停在这儿）与取消（取消时返回 false）。
+        if !cancel.wait() {
+            report.cancelled = true;
+            return report;
+        }
+        let item_label = draft
+            .source
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| draft.source.display().to_string());
+        send(BatchEvent::Progress(
+            index as f32 / total as f32,
+            format!("{}/{} · {item_label} · 准备中", index + 1, total),
+        ));
+        let base = index as f32;
+        let on_progress = |ratio: f32, text: String| {
+            let overall = (base + ratio.clamp(0.0, 1.0)) / total as f32;
+            send(BatchEvent::Progress(overall, format!("{}/{} · {item_label} · {text}", index + 1, total)));
+        };
+        match run_one(draft, cancel, &on_progress) {
+            Ok(path) => {
+                report.exported.push(path);
+                send(BatchEvent::Progress(
+                    (index + 1) as f32 / total as f32,
+                    format!("{}/{} · {item_label} 完成", index + 1, total),
+                ));
+            }
+            Err(msg) if cancel.cancelled() || msg == "已取消导出" => {
+                report.cancelled = true;
+                return report;
+            }
+            Err(msg) => {
+                report.failed.push(format!("{item_label}：{msg}"));
+                send(BatchEvent::Progress(
+                    (index + 1) as f32 / total as f32,
+                    format!("{}/{} · {item_label} 失败，继续下一个", index + 1, total),
+                ));
+            }
+        }
+    }
+    report
+}
+
+/// 起一个批量转码任务：多个源按列表顺序一个接一个跑，全部结束后回一次 `Finished`。
+pub fn spawn_batch(drafts: Vec<Draft>, cancel: Arc<crate::control::Control>) -> Receiver<BatchEvent> {
     let (tx, rx) = channel();
-    let job = Job::new(draft);
     std::thread::spawn(move || {
-        let result = job.run(&tx, &cancel);
-        let _ = tx.send(Event::Finished(result));
+        let progress_tx = tx.clone();
+        let send = move |event: BatchEvent| {
+            let _ = progress_tx.send(event);
+        };
+        let report = run_batch_with(
+            &drafts,
+            &cancel,
+            // 在轮到这一项时才构造 Job（惰性求值 output），前一个刚写出的同名文件也会被避开。
+            |draft, cancel, progress| Job::new(draft).run(cancel, progress),
+            &send,
+        );
+        let _ = tx.send(BatchEvent::Finished(report));
     });
     rx
 }
@@ -292,7 +504,7 @@ impl Job {
         }
     }
 
-    fn run(self, tx: &std::sync::mpsc::Sender<Event>, cancel: &Arc<AtomicBool>) -> Result<PathBuf, String> {
+    fn run(self, cancel: &Arc<crate::control::Control>, progress: &dyn Fn(f32, String)) -> Result<PathBuf, String> {
         let ffmpeg = serpent_media::ffmpeg().map_err(|_| {
             "找不到 ffmpeg：转码需要它。把 ffmpeg.exe 放到本程序旁的 media-binaries\\ 目录，或加入 PATH。"
                 .to_string()
@@ -356,6 +568,8 @@ impl Job {
                 .and_then(|info| info.duration_ms)
                 .map(|ms| ms as f64)
         };
+        #[cfg(windows)]
+        let _monitor = crate::control::monitor(&child,cancel);
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         // 报错那一路单独收：ffmpeg 失败时用户要看到它说了什么，而不是「转码失败」。
@@ -375,7 +589,7 @@ impl Job {
         if let Some(stdout) = stdout {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.cancelled() {
                     let _ = child.kill();
                     break;
                 }
@@ -386,13 +600,13 @@ impl Job {
                     last.1 = value.trim().parse::<f64>().unwrap_or(0.0) / 1000.0;
                 }
                 let (ratio, text) = progress_text(last.0, last.1, total_frames, total_ms);
-                let _ = tx.send(Event::Progress(ratio, text));
+                progress(ratio, text);
             }
         }
         let status = child.wait().map_err(|e| format!("等 ffmpeg 结束失败：{e}"))?;
         let errors = err.join().unwrap_or_default();
         if let Some(list) = &list { let _ = std::fs::remove_file(list); }
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             let _ = std::fs::remove_file(&part);
             return Err("已取消导出".into());
         }
@@ -675,7 +889,7 @@ impl AudioDraft {
 }
 
 /// 起一个音频转换任务；多个源串行跑，进度按「第几个 / 共几个 + 本个百分比」报。
-pub fn spawn_audio(draft: &AudioDraft, cancel: Arc<AtomicBool>) -> Receiver<Event> {
+pub fn spawn_audio(draft: &AudioDraft, cancel: Arc<crate::control::Control>) -> Receiver<Event> {
     let (tx, rx) = channel();
     let draft = AudioDraft {
         sources: draft.sources.clone(),
@@ -689,14 +903,14 @@ pub fn spawn_audio(draft: &AudioDraft, cancel: Arc<AtomicBool>) -> Receiver<Even
     rx
 }
 
-fn run_audio(draft: &AudioDraft, tx: &std::sync::mpsc::Sender<Event>, cancel: &Arc<AtomicBool>) -> Result<PathBuf, String> {
+fn run_audio(draft: &AudioDraft, tx: &std::sync::mpsc::Sender<Event>, cancel: &Arc<crate::control::Control>) -> Result<PathBuf, String> {
     let ffmpeg = serpent_media::ffmpeg().map_err(|_| {
         "找不到 ffmpeg：转换音频需要它。把 ffmpeg.exe 放到本程序旁的 media-binaries\\ 目录，或加入 PATH。".to_string()
     })?;
     let total = draft.sources.len().max(1);
     let mut last = PathBuf::new();
     for (index, source) in draft.sources.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
+        if !cancel.wait() {
             return Err("已取消转换".into());
         }
         let name = source.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -759,11 +973,13 @@ fn run_audio(draft: &AudioDraft, tx: &std::sync::mpsc::Sender<Event>, cancel: &A
             }
             text
         });
+        #[cfg(windows)]
+        let _monitor = crate::control::monitor(&child,cancel);
         let stdout = child.stdout.take();
         if let Some(stdout) = stdout {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
-                if cancel.load(Ordering::Relaxed) {
+                if cancel.cancelled() {
                     let _ = child.kill();
                     break;
                 }
@@ -778,7 +994,7 @@ fn run_audio(draft: &AudioDraft, tx: &std::sync::mpsc::Sender<Event>, cancel: &A
         }
         let status = child.wait().map_err(|e| format!("等 ffmpeg 结束失败：{e}"))?;
         let errors = err.join().unwrap_or_default();
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             let _ = std::fs::remove_file(&part);
             return Err("已取消转换".into());
         }
@@ -875,6 +1091,147 @@ mod tests {
         let list = concat_list(&[PathBuf::from(r"C:\a b\it's_0001.png")]);
         assert_eq!(list, "file 'C:/a b/it'\\''s_0001.png'\n");
         assert!(!list.contains("duration"));
+    }
+
+    #[test]
+    fn video_batch_shares_options_and_preserves_order() {
+        let mut batch = VideoBatch::new(vec![
+            VideoSource::Video(PathBuf::from("b.mp4")),
+            VideoSource::Video(PathBuf::from("a.mkv")),
+            VideoSource::Sequence { frames: vec![PathBuf::from("s1.png"), PathBuf::from("s2.png")], source: PathBuf::from("s1.png") },
+        ]);
+        assert!(batch.summary().contains("3 个视频依次导出"));
+        assert!(!batch.all_sequences());
+        batch.set_container(Container::Mov);
+        batch.codec = Codec::ProRes4444;
+        batch.scale = Scale::P1080;
+        batch.ratio = Ratio::P50;
+        let drafts = batch.drafts();
+        assert_eq!(drafts.len(), 3);
+        assert_eq!(drafts[0].source, PathBuf::from("b.mp4"));
+        assert_eq!(drafts[1].source, PathBuf::from("a.mkv"));
+        assert!(drafts[2].is_sequence && drafts[2].frames.len() == 2);
+        for d in &drafts {
+            assert_eq!(d.container, Container::Mov);
+            assert_eq!(d.codec, Codec::ProRes4444);
+            assert!(d.scale == Scale::P1080);
+            assert!(d.ratio == Ratio::P50);
+        }
+        // MP4 收掉透明编码的逻辑同样作用于整批。
+        batch.set_container(Container::Mp4);
+        assert_eq!(batch.codec, Codec::H264);
+
+        // 单条预览与旧 Draft 一致。
+        let single = VideoBatch::new(vec![VideoSource::Video(PathBuf::from("only.mov"))]);
+        assert_eq!(single.summary(), "整段视频 → MP4 / H.264 / 原始");
+        assert_eq!(single.output_preview(), single.output_for(&single.sources[0]).file_name().unwrap().to_string_lossy());
+        let seq_single = VideoBatch::new(vec![VideoSource::Sequence {
+            frames: vec![PathBuf::from("f1.png")],
+            source: PathBuf::from("f1.png"),
+        }]);
+        assert!(seq_single.all_sequences());
+        assert!(seq_single.summary().contains("1 帧 · 24fps"));
+    }
+
+    #[test]
+    fn batch_runs_sequentially_and_continues_after_one_failure() {
+        let drafts = vec![
+            Draft::video(PathBuf::from("第一.mp4")),
+            Draft::video(PathBuf::from("坏掉.mp4")),
+            Draft::video(PathBuf::from("第三.mp4")),
+        ];
+        let cancel = Arc::new(crate::control::Control::default());
+        let order = std::sync::Mutex::new(Vec::new());
+        let progresses = std::sync::Mutex::new(Vec::new());
+        let report = run_batch_with(
+            &drafts,
+            &cancel,
+            |d, _, prog| {
+                order.lock().unwrap().push(d.source.clone());
+                prog(0.5, "半程".into());
+                if d.source.to_string_lossy().contains("坏掉") {
+                    Err("模拟损坏视频".into())
+                } else {
+                    Ok(d.source.with_extension("mov"))
+                }
+            },
+            &|ev| {
+                if let BatchEvent::Progress(r, _) = ev {
+                    progresses.lock().unwrap().push(r);
+                }
+            },
+        );
+        assert_eq!(order.lock().unwrap().as_slice(), &[
+            PathBuf::from("第一.mp4"),
+            PathBuf::from("坏掉.mp4"),
+            PathBuf::from("第三.mp4"),
+        ]);
+        assert_eq!(report.exported.len(), 2);
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].contains("坏掉.mp4") && report.failed[0].contains("模拟损坏视频"));
+        assert!(report.ok() == false);
+        assert!(!report.cancelled);
+        assert_eq!(progresses.lock().unwrap().last().copied(), Some(1.0));
+        assert!(report.status_text().contains("成功 2 个，失败 1 个"));
+    }
+
+    #[test]
+    fn batch_stops_remaining_items_when_cancelled() {
+        let drafts = vec![
+            Draft::video(PathBuf::from("1.mp4")),
+            Draft::video(PathBuf::from("2.mp4")),
+            Draft::video(PathBuf::from("3.mp4")),
+        ];
+        let cancel = Arc::new(crate::control::Control::default());
+        let count = std::cell::Cell::new(0);
+        let report = run_batch_with(
+            &drafts,
+            &cancel,
+            |_, c, _| {
+                count.set(count.get() + 1);
+                c.cancel();
+                Err("已取消导出".into())
+            },
+            &|_| {},
+        );
+        assert_eq!(count.get(), 1, "取消后后面的条目不能再跑");
+        assert!(report.cancelled);
+        assert!(report.exported.is_empty() && report.failed.is_empty());
+        assert_eq!(report.status_text(), "已取消导出");
+    }
+
+    #[test]
+    fn batch_output_collision_resolved_lazily_per_item() {
+        // a.mp4 和 a.mov 同目录同名干，默认都转 .mp4 时会想要同一个 a.mp4；
+        // 因为轮到每个条目时才求值 draft.output()，第二个会自动落成 a_1.mp4，不覆盖第一个。
+        let dir = std::env::temp_dir().join(format!("cubby-batch-out-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s1 = dir.join("a.mp4");
+        let s2 = dir.join("a.mov");
+        std::fs::write(&s1, b"1").unwrap();
+        std::fs::write(&s2, b"2").unwrap();
+        let drafts = vec![Draft::video(s1.clone()), Draft::video(s2.clone())];
+        let cancel = Arc::new(crate::control::Control::default());
+        let report = run_batch_with(
+            &drafts,
+            &cancel,
+            |d, _, _| {
+                let out = d.output();
+                std::fs::write(&out, b"done").unwrap();
+                Ok(out)
+            },
+            &|_| {},
+        );
+        assert_eq!(report.exported.len(), 2);
+        assert_eq!(report.exported[0], dir.join("a_1.mp4"));
+        assert_eq!(report.exported[1], dir.join("a_2.mp4"));
+        // 源文件本身绝不能被覆盖。
+        assert_eq!(std::fs::read(&s1).unwrap(), b"1");
+        assert_eq!(std::fs::read(&s2).unwrap(), b"2");
+        assert!(report.ok());
+        assert_eq!(report.status_text(), "批量导出完成：已依次输出 2 个视频");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

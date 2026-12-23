@@ -92,6 +92,10 @@ pub enum Event { Progress(Progress), Done { messages: Vec<String>, moved: Vec<(P
 
 /// 同一时刻只允许一个文件任务（界面有 busy 闸），所以暂停标志也只需全局一份。
 /// 后台线程在「每块拷贝之间 / 每项开始前」看它，界面点一下就能让正在搬的文件解锁。
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+pub fn cancelled()->bool {CANCELLED.load(Ordering::Acquire)}
+pub fn stop() { CANCELLED.store(true, Ordering::Release); set_paused(false); }
+pub fn reset() { CANCELLED.store(false, Ordering::Release); set_paused(false); }
 static PAUSED: AtomicBool = AtomicBool::new(false);
 
 pub fn paused() -> bool { PAUSED.load(Ordering::Relaxed) }
@@ -103,7 +107,7 @@ pub fn toggle_paused() -> bool {
 }
 /// 暂停期间就地等待；用 40ms 一醒而不是条件变量，界面与后台都不需要额外的同步对象。
 fn wait_while_paused() {
-    while paused() { std::thread::sleep(Duration::from_millis(40)); }
+    while paused() && !CANCELLED.load(Ordering::Acquire) { std::thread::sleep(Duration::from_millis(40)); }
 }
 
 /// 后台线程与界面共享的计数板。复制线程只做 `fetch_add`，计时线程按拍快照。
@@ -164,6 +168,8 @@ pub(crate) const MAX_DEPTH: usize = 256;
 fn measure(path:&Path)->(u64,u64) { measure_depth(path,0) }
 fn measure_depth(path:&Path,depth:usize)->(u64,u64) {
     use std::os::windows::fs::MetadataExt;
+    wait_while_paused();
+    if cancelled() {return (0,0);}
     let Ok(meta)=std::fs::symlink_metadata(path) else { return (0,0) };
     if meta.file_attributes() & 0x400 != 0 { return (0,0); }
     if meta.is_dir() {
@@ -171,13 +177,17 @@ fn measure_depth(path:&Path,depth:usize)->(u64,u64) {
         if depth >= MAX_DEPTH { return (0,0); }
         let Ok(list)=std::fs::read_dir(path) else { return (0,0) };
         let mut bytes=0; let mut files=0;
-        for item in list.flatten() { let (b,f)=measure_depth(&item.path(),depth+1); bytes+=b; files+=f; }
+        for item in list.flatten() { if cancelled(){break;} let (b,f)=measure_depth(&item.path(),depth+1); bytes+=b; files+=f; }
         (bytes,files)
     } else {
         (meta.len(),1)
     }
 }
 fn copy_new(from:&Path,to:&Path,shared:Option<&Shared>,depth:usize)->Result<()> {
+    if shared.is_some() {
+        wait_while_paused();
+        if cancelled(){bail!("已取消复制，源文件保留");}
+    }
     check_source(from)?;
     if from.is_dir() {
         if depth >= MAX_DEPTH { bail!("目录层级超过 {} 层，已中止（源保留）：{}", MAX_DEPTH, from.display()); }
@@ -192,6 +202,11 @@ fn copy_new(from:&Path,to:&Path,shared:Option<&Shared>,depth:usize)->Result<()> 
         loop {
             // 暂停：停在两个 1MB 块之间，已写出的部分保持完整，继续时从这里接着搬。
             wait_while_paused();
+            if shared.is_some() && CANCELLED.load(Ordering::Acquire) {
+                drop(dest);
+                let _=fs::remove_file(to);
+                bail!("已取消复制，源文件保留");
+            }
             let read=source.read(&mut buffer)?;
             if read==0 {break}
             dest.write_all(&buffer[..read])?;
@@ -279,6 +294,7 @@ fn run_job(store:&mut Store,job:&Job,tx:&mpsc::Sender<Event>)->(Vec<String>,Vec<
     for (i,path) in paths.iter().enumerate(){
         // 暂停时停在这一项的起点：已经落地的不回滚，没碰的一概不动。
         wait_while_paused();
+        if CANCELLED.load(Ordering::Acquire) { messages.push("已取消剩余文件任务".into()); break; }
         if let Ok(mut current)=shared.current.lock(){
             *current=path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||path.display().to_string());
         }

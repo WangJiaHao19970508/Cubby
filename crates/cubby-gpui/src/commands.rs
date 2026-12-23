@@ -7,7 +7,7 @@ fn moved_path(path:&std::path::Path,from:&std::path::Path,to:&std::path::Path) -
     Some(if tail.as_os_str().is_empty() { to.to_owned() } else { to.join(tail) })
 }
 
-fn sync_smart_links(groups:&mut [backend::SmartFolder], moved:&[(PathBuf,PathBuf)]) {
+pub(super) fn sync_smart_links(groups:&mut [backend::SmartFolder], moved:&[(PathBuf,PathBuf)]) {
     if moved.is_empty() {return}
     let targets:HashMap<_,_>=moved.iter().map(|(a,b)|(Root::path_key(a),b)).collect();
     for group in groups {
@@ -94,7 +94,7 @@ fn moving_out_of_downloads_requires_confirmation() {
 }
 
 impl Root {
-    pub(super) fn visible_paths(&self,cx:&App)->Vec<PathBuf>{let q=self.nav.search.read(cx).content.as_ref();self.nav.entries.iter().filter(|e|backend::matches(e,q)).map(|e|e.path.clone()).collect()}
+    pub(super) fn visible_paths(&self,cx:&App)->Vec<PathBuf>{let q=self.nav.search.read(cx).content.as_ref();self.nav.entries.iter().filter(|e| (self.store.settings.layout_mode != 5 || !e.dir) && backend::matches(e,q)).map(|e|e.path.clone()).collect()}
     /// 序列卡片在磁盘上是一整串帧：删 / 复制 / 拖出去都要展开，不能只动首帧。
     ///
     /// **只对「目录页里那张折叠卡片」成立**：卡片的 `path` 是首帧、`sequence` 指向整段。
@@ -117,7 +117,7 @@ impl Root {
         !self.job.job_paused && self.job.job_transfer && self.job.job_locked.contains(&Self::path_key(path))
     }
     pub(super) fn toggle_transfer_pause(&mut self,cx:&mut Context<Self>){
-        if !self.job.busy || !self.job.job_transfer { return; }
+        if !self.job.busy { return; }
         let paused=file_ops::toggle_paused();
         self.job.job_paused=paused;
         self.status=if paused{"文件任务已暂停，传输中的文件现在可以操作".into()}else{"文件任务已继续".into()};
@@ -135,28 +135,10 @@ impl Root {
         (paths.len()==sequence.frames()).then(||(sequence.name(),sequence.frames()))
     }
     pub(super) fn choose(&mut self,path:PathBuf,ctrl:bool,shift:bool,cx:&mut Context<Self>){let v=self.visible_paths(cx);self.selection.click(path.clone(),&v,ctrl,shift);self.nav.selected=Some(path);self.menu.menu_at=None;cx.notify();}
-    pub(super) fn copy_files(&mut self,cut:bool,cx:&mut Context<Self>){if self.job.busy{return;}let paths=self.chosen_paths(cx);if paths.is_empty(){return;}self.status=format!("已{} {} 项，进入目标目录后 Ctrl+V",if cut{"剪切"}else{"复制"},paths.len());self.clipboard=Some((paths,cut));cx.notify();}
+    pub(super) fn copy_files(&mut self,cut:bool,cx:&mut Context<Self>){if self.job.busy{return;}let paths=self.chosen_paths(cx);if paths.is_empty(){return;}self.status=format!("已{} {} 项，进入目标目录后 Ctrl+V",if cut{"剪切"}else{"复制"},paths.len());self.clipboard_sequence=clipboard_import::sequence();self.clipboard=Some((paths,cut));cx.notify();}
     pub(super) fn paste_files(&mut self,cx:&mut Context<Self>){
-        if let Page::Smart(index)=self.nav.page {
-            if let (Some(smart),Some((paths,_)))=(self.store.settings.smart.get(index),self.clipboard.clone()) {
-                let name=smart.name.clone();
-                self.add_to_smart(&name,DragItem::Files(paths),cx);
-                if !self.status_bad {
-                    if let Some((_,cut))=&mut self.clipboard { *cut=false; }
-                }
-            }
-            return;
-        }
-        if self.nav.page!=Page::Files{self.status="请进入真实目录后粘贴".into();cx.notify();return;}
-        let Some((paths,cut))=self.clipboard.clone() else {return};
-        let target=self.nav.tabs[self.nav.active].path().to_owned();
-        // 目标里已经有同名项：和「从外面拖进来」走同一套问答（覆盖 / 附加），
-        // 而不是丢一句「目标已存在」就算失败。
-        if !file_ops::name_conflicts(&paths,&target).is_empty(){
-            self.status="有同名文件：选覆盖还是附加".into();self.status_bad=false;
-            self.menu.drop_conflict=Some((paths,target,cut));cx.notify();return;
-        }
-        self.start_job(file_ops::Job::Transfer{paths,target,cut,conflict:file_ops::Conflict::Fail},cx);}
+        self.paste_into(None,cx);
+    }
     pub(super) fn start_job(&mut self,job:file_ops::Job,cx:&mut Context<Self>){if self.job.busy{self.job.job_quiet=None;self.status="请等待当前文件任务完成".into();cx.notify();return;}
         if let file_ops::Job::Transfer{paths,target,cut:true,..}=&job {
             let dir=self.capture_dir.clone().unwrap_or_else(capture::default_download_dir);
@@ -177,7 +159,7 @@ impl Root {
         // 按住了反而像卡了一下。
         self.job.job_transfer=matches!(&job,file_ops::Job::Transfer{..});
         self.job.job_paused=false;
-        file_ops::set_paused(false);
+        file_ops::reset();
         self.job.job_locked.clear();
         if let file_ops::Job::Transfer{paths,..}=&job {
             // 整批都锁：排队中的那几张也别让人删 / 改，否则轮到它时会报「源不存在」。
@@ -191,7 +173,7 @@ impl Root {
             self.view_state.volume_open=false;
             self.view_state.layout_open=false;
         }
-        self.job.busy=true;self.status="文件任务已提交后台".into();let store=Store{root:self.store.root.clone(),settings:self.store.settings.clone()};file_ops::spawn(job,store,self.job.op_tx.clone());cx.notify();}
+        self.job.busy=true;self.status="文件任务已提交后台".into();let store=Store{root:self.store.root.clone(),settings:self.store.settings.clone(),sidecars:Default::default()};file_ops::spawn(job,store,self.job.op_tx.clone());cx.notify();}
     /// 默认删除**不再弹确认**：直接进回收站（用户 2026-11-21：「默认删除不用提示，
     /// 直接删到回收站就行」）。回收站里还能还原，误删也有退路。
     pub(super) fn request_delete(&mut self,cx:&mut Context<Self>){
@@ -227,11 +209,12 @@ impl Root {
             }
         },
         file_ops::Event::Done{messages,moved,deleted_settings,skipped}=>{
+            let cancelled=file_ops::cancelled();
             self.job.busy=false;
             self.job.job_progress=None;
             self.job.job_transfer=false;
             self.job.job_paused=false;
-            file_ops::set_paused(false);
+            file_ops::reset();
             self.job.job_locked.clear();
             if let Some(settings)=deleted_settings{self.store.settings.trash=settings.trash;self.store.settings.favorites=settings.favorites;self.store.settings.smart=settings.smart;}
             sync_smart_links(&mut self.store.settings.smart,&moved);
@@ -248,7 +231,9 @@ impl Root {
             if self.clipboard.as_ref().is_some_and(|(p,_)|p.is_empty()){self.clipboard=None;}
             let failures=messages.iter().filter(|m|m.contains("失败：")).count();
             // 跳过的不算成功：单独报出来，用户才知道「拖进去 10 个只落地 7 个」。
-            let summary=if skipped>0{
+            let summary=if cancelled {
+                format!("已取消文件任务 · 完成 {} 项",messages.iter().filter(|m|m.contains("成功：")).count())
+            }else if skipped>0{
                 format!("任务结束：成功 {}，内容重复跳过 {}，失败 {}",messages.len()-failures-skipped,skipped,failures)
             }else{
                 format!("任务结束：成功 {}，失败 {}",messages.len()-failures,failures)
@@ -257,7 +242,7 @@ impl Root {
             let save=self.store.save();
             // 左侧树里删目录只摘这一条：整棵树清空 / 整页重扫会让列表闪一下，
             // 当前标签在已删目录里时还会冒出 os error 3（用户 2026-11-30）。
-            if let Some(paths)=self.job.job_quiet.take(){self.drop_paths_quiet(&paths,cx);}
+            if let Some(mut paths)=self.job.job_quiet.take(){paths.retain(|p|!p.exists());if !paths.is_empty(){self.drop_paths_quiet(&paths,cx);}}
             else{
                 // 以前这里 `tree.clear()`：任何复制 / 移动 / 删除都会把整棵树的
                 // 子项缓存清掉，展开状态还在、行却没了，看起来就是「文件夹自己折叠了」。

@@ -4,7 +4,7 @@ const KIND_LABEL = { image: '图片', svg: 'SVG', video: '视频', audio: '音�
 const SOURCE_LABEL = {
   img: '图片', background: '背景图', svg: '内联 SVG', video: '视频', audio: '音频',
   link: '链接', canvas: '画布', poster: '视频封面', meta: '页面封面', embed: '嵌入', page: '页面',
-  'video-frame': '视频当前帧',
+  'video-frame': '视频当前帧', 'x-post': 'X 视频',
 };
 
 const state = {
@@ -24,7 +24,7 @@ function setMsg(text) {
 }
 
 function previewSrc(item) {
-  return item.previewUrl || item.dataUrl || item.url || '';
+  return item.previewUrl || (['video', 'audio'].includes(item.kind) ? '' : item.dataUrl || item.url || '');
 }
 
 function visibleItems() {
@@ -45,7 +45,8 @@ function mergeResults(results) {
       if (raw.inline && raw.content) key = `svg:${raw.content}`;
       else if (raw.dataUrl) key = `data:${raw.kind}:${String(raw.dataUrl).slice(0, 160)}:${raw.dataUrl.length}`;
       else if (raw.url) key = `${raw.kind}:${raw.url}`;
-      else if (raw.videoId) key = `frame:${raw.videoId}`;
+      else if (raw.post) key = 'x:' + raw.post.status + ':' + raw.post.index;
+      else if (raw.videoId) key = `frame:${frameId}:${raw.videoId}`;
       else return;
       if (seen.has(key)) return;
       seen.add(key);
@@ -134,7 +135,7 @@ function render() {
     const meta = document.createElement('div');
     meta.className = 'meta';
     const dims = item.width ? ` · ${item.width}×${item.height || '?'}` : '';
-    const status = item._status === 'ok' ? ' · ✓ 已保存' : item._status === 'fail' ? ' · ✗ 失败' : '';
+    const status = item._status === 'queued' ? ' · 已提交' : item._status === 'ok' ? ' · ✓ 已保存' : item._status === 'fail' ? ' · ✗ 失败' : '';
     meta.textContent = `${KIND_LABEL[item.kind] || item.kind} · ${SOURCE_LABEL[item.source] || item.source || ''}${dims}${status}`;
     info.append(name, meta);
     row.append(check, thumb, info);
@@ -207,7 +208,7 @@ async function saveOne(item) {
   } catch (error) {
     result = { ok: false, error: String(error && error.message ? error.message : error) };
   }
-  if (result && result.ok) item._status = 'ok';
+  if (result && result.ok) item._status = result.queued ? 'queued' : 'ok';
   else {
     item._status = 'fail';
     item._error = (result && result.error) || '未知错误';
@@ -226,7 +227,7 @@ async function saveSelected() {
   if (!targets.length) { setMsg('先勾选要保存的素材'); return; }
   state.saving = true;
   render();
-  let ok = 0;
+  let ok = 0, queued = 0;
   let dedup = 0;
   let fail = 0;
   let firstError = '';
@@ -240,8 +241,8 @@ async function saveSelected() {
       result = { ok: false, error: String(error && error.message ? error.message : error) };
     }
     if (result && result.ok) {
-      item._status = 'ok';
-      ok += 1;
+      item._status = result.queued ? 'queued' : 'ok';
+      if (result.queued) queued += 1; else ok += 1;
       if (result.dedup) dedup += 1;
     } else {
       item._status = 'fail';
@@ -254,6 +255,7 @@ async function saveSelected() {
   state.saving = false;
   render();
   const parts = [];
+  if (queued) parts.push('已提交 ' + queued + ' 项到 Cubby 任务进度');
   if (ok) parts.push(`成功 ${ok} 项${dedup ? `（其中 ${dedup} 项已存在，未重复保存）` : ''}`);
   if (fail) parts.push(`失败 ${fail} 项：${firstError}`);
   setMsg(parts.join('，'));

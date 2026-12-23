@@ -118,9 +118,12 @@ pub struct RenderOptions<'a> {
 /// 覆盖到所有材质上的标量参数。`None` 表示这一项不覆盖。
 #[derive(Clone, Copy, Default, PartialEq, Debug)]
 pub struct MaterialTuning {
+    pub unlit: bool,
     pub roughness: Option<f32>,
     pub metallic: Option<f32>,
     pub normal_strength: Option<f32>,
+    pub flip_normal_green: bool,
+    pub reconstruct_normal_z: bool,
     pub ao_strength: Option<f32>,
     pub emission_strength: Option<f32>,
     pub base_color: Option<[f32; 3]>,
@@ -439,7 +442,7 @@ fn raster_triangle(
                 basis.eye[2] - world[2],
             ]);
             let color = shade(mesh, index, normal, uv, view, opts);
-            let rgb = if opts.mode.channel() > 0 {
+            let rgb = if opts.mode.channel() > 0 || opts.tuning.unlit {
                 color.map(|v| (v.clamp(0., 1.) * 255.).round() as u8)
             } else { tonemap(color, opts.exposure) };
             depth[slot] = z;
@@ -468,13 +471,21 @@ fn shade(
     metallic = opts.tuning.metallic.unwrap_or(metallic);
     if let (Some(m), true) = (material, mesh.has_uvs()) {
         if let Some(texture) = &m.texture {
-            let tex = texture.sample(uv[0], uv[1]);
+            let mut tex = texture.sample(uv[0], uv[1]);
+            if opts.mode.channel() == 0 && !opts.tuning.unlit {
+                tex = tex.map(|c| c.powf(2.2));
+            }
             base = [base[0] * tex[0], base[1] * tex[1], base[2] * tex[2]];
         }
         if let Some(texture) = &m.normal {
             let t = texture.sample(uv[0], uv[1]);
             let strength = opts.tuning.normal_strength.unwrap_or(1.);
-            tangent = [(t[0] * 2. - 1.) * strength, (t[1] * 2. - 1.) * strength, t[2] * 2. - 1.];
+            let x = t[0] * 2. - 1.;
+            let y = (t[1] * 2. - 1.) * if opts.tuning.flip_normal_green { -1. } else { 1. };
+            let z = if opts.tuning.reconstruct_normal_z {
+                (1. - x*x - y*y).max(0.).sqrt()
+            } else { t[2] * 2. - 1. };
+            tangent = [x * strength, y * strength, z];
         }
         if let Some(texture) = &m.roughness_texture { roughness = texture.sample(uv[0], uv[1])[0] * opts.tuning.roughness.unwrap_or(1.); }
         if let Some(texture) = &m.metallic_texture { metallic = texture.sample(uv[0], uv[1])[0] * opts.tuning.metallic.unwrap_or(1.); }
@@ -528,7 +539,10 @@ fn shade(
         base = [0.60, 0.62, 0.65];
         metallic = 0.0;
         roughness = 0.85;
+        occlusion = 1.;
+        emission = [0.;3];
     }
+    if opts.tuning.unlit { return std::array::from_fn(|i| base[i]+emission[i]); }
 
     // 双面：如果这里没有法线贴图，上面的几何法线已经翻过，无需再次翻转。
 
@@ -545,14 +559,13 @@ fn shade(
     match opts.environment {
         Some(env) => {
             let irr = env.irradiance(normal);
-            for i in 0..3 {
-                color[i] += irr[i] * base[i] * kd * occlusion;
-            }
             let r = reflect([-view[0], -view[1], -view[2]], normal);
             let spec = env.specular(r, roughness);
-            let spec_strength = fresnel * (1.0 - roughness * 0.85);
+            let grazing = (1. - ndv).powi(5) * (1. - roughness).powi(2);
             for i in 0..3 {
-                color[i] += spec[i] * spec_tint[i] * (1.0 + spec_strength * 3.0);
+                let f = spec_tint[i] + (1. - spec_tint[i])*grazing;
+                let diffuse = irr[i]*base[i]*kd*(1.-f);
+                color[i] = (diffuse + spec[i]*f*(1.-0.72*roughness*roughness))*occlusion;
             }
         }
         None => {

@@ -1,18 +1,21 @@
 {
   "manifest_version": 3,
   "name": "Cubby 网页素材抓取",
-  "version": "1.1.1",
-  "description": "从网页选择图片、SVG、音频和视频，批量保存到本机 Cubby 的下载收藏夹。支持保存视频当前帧，需安装并运行 Cubby 桌面版。",
+  "version": "1.1.3",
+  "description": "保存网页图片、SVG、音视频到本机 Cubby。视频左上角可存视频、存帧或录制允许的片段。X 公开视频下载需要 Cubby 0.1.335 及本机 yt-dlp。",
   "minimum_chrome_version": "102",
   "permissions": [
     "contextMenus",
     "storage",
     "activeTab",
-    "scripting"
+    "scripting",
+    "cookies",
+    "tabs"
   ],
   "host_permissions": [
-    "http://*/*",
-    "https://*/*"
+    "<all_urls>",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
   ],
   "background": {
     "service_worker": "background.js"
@@ -36,14 +39,14 @@
   "content_scripts": [
     {
       "matches": [
-        "http://*/*",
-        "https://*/*"
+        "<all_urls>"
       ],
       "js": [
         "content.js"
       ],
       "run_at": "document_idle",
-      "all_frames": true
+      "all_frames": true,
+      "match_about_blank": true
     }
   ]
 }

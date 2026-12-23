@@ -10,7 +10,6 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
     time::{Duration, Instant},
@@ -216,7 +215,7 @@ pub struct CryState {
     pub progress: f32,
     pub progress_text: String,
     pub export_rx: Option<mpsc::Receiver<CryEvent>>,
-    pub cancel: Option<Arc<AtomicBool>>,
+    pub cancel: Option<Arc<crate::control::Control>>,
     pub status: String,
     pub error: Option<String>,
     pub last_output: Option<PathBuf>,
@@ -1238,7 +1237,7 @@ fn psd_nodes(job: &CryJob, decoded: &DecodedFrame, cache: &mut MaskCache) -> Vec
     nodes
 }
 
-fn run_export(job: CryJob, cancel: Arc<AtomicBool>, tx: mpsc::Sender<CryEvent>) -> Result<String, String> {
+fn run_export(job: CryJob, cancel: Arc<crate::control::Control>, tx: mpsc::Sender<CryEvent>) -> Result<String, String> {
     let plan = plan_targets(&job)?;
     let total = plan.iter().map(|frame| frame.targets.len()).sum::<usize>().max(1);
     let mut done = 0usize;
@@ -1252,7 +1251,7 @@ fn run_export(job: CryJob, cancel: Arc<AtomicBool>, tx: mpsc::Sender<CryEvent>) 
     }
     let mut last = String::new();
     for planned in &plan {
-        if cancel.load(Ordering::Acquire) { return Err("已取消".into()); }
+        if !cancel.wait() { return Err("已取消".into()); }
         let pair = &job.pairs[planned.frame.min(job.pairs.len() - 1)];
         let decoded = decode_frame(&pair.0, &pair.1, &job.meta)?;
         let width = decoded.source.width() as usize;
@@ -1317,7 +1316,7 @@ fn run_export(job: CryJob, cancel: Arc<AtomicBool>, tx: mpsc::Sender<CryEvent>) 
             let _ = tx.send(CryEvent::Progress((done as f32 / total as f32).min(1.0), path.file_name().unwrap_or_default().to_string_lossy().into_owned()));
         } else {
             for target in &planned.targets {
-                if cancel.load(Ordering::Acquire) { return Err("已取消".into()); }
+                if !cancel.wait() { return Err("已取消".into()); }
                 let coverage = if let Some(unit_index) = target.unit {
                     units.get(unit_index).map(|unit| resample_mask(
                         &decoded.layers_coverage(&unit.members),
@@ -1690,7 +1689,7 @@ impl Root {
             cx.notify();
             return;
         }
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(crate::control::Control::default());
         let stop = cancel.clone();
         let (tx, rx) = mpsc::channel();
         self.export_state.cry.running = true;
@@ -1716,14 +1715,6 @@ impl Root {
         cx.notify();
     }
 
-    fn cry_cancel_export(&mut self, cx: &mut Context<Self>) {
-        if let Some(cancel) = &self.export_state.cry.cancel {
-            cancel.store(true, Ordering::Release);
-            self.export_state.cry.status = "正在取消…".into();
-            cx.notify();
-        }
-    }
-
     fn cry_pick_output(&mut self, cx: &mut Context<Self>) {
         let (directory, name, ext) = match &self.export_state.cry.doc {
             Some(doc) => (
@@ -1746,7 +1737,7 @@ impl Root {
     }
 
     fn close_cry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cancel) = &self.export_state.cry.cancel { cancel.store(true, Ordering::Release); }
+        if let Some(cancel) = &self.export_state.cry.cancel { cancel.cancel(); }
         let old = std::mem::take(&mut self.export_state.cry);
         if let Some(image) = old.preview {
             cx.defer(move |app| app.drop_image(image, None));
@@ -2049,7 +2040,7 @@ impl Root {
                 export = export.child(div().h(px(4.)).w_full().rounded(px(2.)).bg(rgb(pal.widget)).child(div().h(px(4.)).w(px((side - 20.).max(20.) * progress.clamp(0., 1.))).rounded(px(2.)).bg(rgb(pal.accent))));
                 export = export.child(div().flex().items_center().gap(px(6.))
                     .child(div().flex_1().text_size(px(9.5)).text_color(rgb(pal.weak)).child(progress_text))
-                    .child(div().id("cry-cancel").px(px(6.)).py(px(3.)).rounded(px(4.)).cursor_pointer().text_size(px(10.)).text_color(rgb(pal.danger)).hover(move |s| s.bg(rgb(pal.hover))).on_click(cx.listener(|s, _, _, cx| s.cry_cancel_export(cx))).child("取消")));
+                    .when_some(self.export_state.cry.cancel.as_ref(), |d,c|d.child(self.task_buttons("cry-panel",c,cx))));
             } else {
                 export = export.child(div().id("cry-export").w_full().h(px(28.)).flex().items_center().justify_center().rounded(px(5.)).cursor_pointer().bg(rgb(pal.accent)).text_size(px(11.5)).text_color(rgb(0xffffff)).on_click(cx.listener(|s, _, _, cx| s.cry_start_export(cx))).child("导出"));
             }
@@ -2167,7 +2158,7 @@ mod tests {
         };
         let (tx, _rx) = mpsc::channel();
         let started = Instant::now();
-        run_export(job, Arc::new(AtomicBool::new(false)), tx).unwrap();
+        run_export(job, Arc::new(crate::control::Control::default()), tx).unwrap();
         assert!(doc.output.is_file(), "合并遮罩没有落盘");
         assert!(started.elapsed() < Duration::from_secs(10), "合并遮罩不该因为图层多而变慢");
     }
@@ -2268,20 +2259,20 @@ mod tests {
         let mut psd_job = job(CryFormat::Psd, psd_path.clone());
         psd_job.format = CryFormat::Psd;
         let (tx, _rx) = mpsc::channel();
-        run_export(psd_job, Arc::new(AtomicBool::new(false)), tx).unwrap();
+        run_export(psd_job, Arc::new(crate::control::Control::default()), tx).unwrap();
         let stack = serpent_thumb::psd::decode_layers_file(&psd_path).unwrap();
         assert!(stack.layers.iter().any(|layer| layer.is_group));
         assert!(stack.layers.iter().any(|layer| layer.name == "原始图像"));
 
         let exr_path = dir.path().join("out.exr");
         let (tx, _rx) = mpsc::channel();
-        run_export(job(CryFormat::Exr, exr_path.clone()), Arc::new(AtomicBool::new(false)), tx).unwrap();
+        run_export(job(CryFormat::Exr, exr_path.clone()), Arc::new(crate::control::Control::default()), tx).unwrap();
         let exr_meta = MetaData::read_from_file(&exr_path, false).unwrap();
         assert_eq!(exr_meta.headers[0].layer_size, Vec2(8, 4));
 
         let matte_path = dir.path().join("out.png");
         let (tx, _rx) = mpsc::channel();
-        run_export(job(CryFormat::Matte, matte_path.clone()), Arc::new(AtomicBool::new(false)), tx).unwrap();
+        run_export(job(CryFormat::Matte, matte_path.clone()), Arc::new(crate::control::Control::default()), tx).unwrap();
         let matte = image::open(&matte_path).unwrap().into_rgba8();
         assert_eq!(matte.dimensions(), (8, 4));
         assert_eq!(matte.get_pixel(0, 0)[3], 255);
@@ -2402,7 +2393,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let crypto = dir.path().join("view.cryptomatte.exr");
         write_crypto(&crypto, 8, 4, &[(0x98a93cb1, 1.0), (0xcddbfe07, 1.0)]);
-        let clip = crate::preview::decode(&crypto, &AtomicBool::new(false)).unwrap();
+        let clip = crate::preview::decode(&crypto, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         assert!(clip.description.contains("Cryptomatte"), "{}", clip.description);
         // ID 图没有「线性颜色」，不该出现曝光滑块。
         assert!(clip.hdr.is_none());
@@ -2448,7 +2439,7 @@ mod tests {
             output: output.join("probe.psd"), split_mattes: false, current: 0,
         };
         let (tx, _rx) = mpsc::channel();
-        run_export(job, Arc::new(AtomicBool::new(false)), tx).unwrap();
+        run_export(job, Arc::new(crate::control::Control::default()), tx).unwrap();
         let stack = serpent_thumb::psd::decode_layers_file(&output.join("probe.psd")).unwrap();
         println!("PSD 图层 {} 个，组 {} 个", stack.layers.len(), stack.layers.iter().filter(|layer| layer.is_group).count());
         assert!(stack.layers.iter().any(|layer| layer.is_group));
@@ -2517,7 +2508,7 @@ mod tests {
         for format in [CryFormat::Png,CryFormat::Matte] {
             job.format=format;
             let plan=plan_targets(&job).unwrap();
-            run_export(job.clone(),Arc::new(AtomicBool::new(false)),mpsc::channel().0).unwrap();
+            run_export(job.clone(),Arc::new(crate::control::Control::default()),mpsc::channel().0).unwrap();
             for (i,p) in plan.iter().enumerate() {
                 assert!(p.targets[0].path.ends_with(format!("cut_{:04}.png",i+12)));
                 let pixel=image::open(&p.targets[0].path).unwrap().into_rgba8().get_pixel(0,0).0;

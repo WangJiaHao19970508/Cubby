@@ -136,9 +136,32 @@ pub fn crop(base: &RgbaImage, rect: CropRect) -> Option<RgbaImage> {
 }
 
 /// 通道开关落在 BGRA 像素上：被关掉的通道清零、alpha 至少留 1（否则整张隐身）。
+/// 右键单独显示一个通道：index 0=R 1=G 2=B 3=A；再点同一个已单独显示的通道则恢复全部。
+pub fn toggle_solo(current: [bool; 4], index: usize) -> [bool; 4] {
+    if index >= 4 {
+        return current;
+    }
+    let already_solo = (0..4).all(|i| current[i] == (i == index));
+    if already_solo {
+        return [true; 4];
+    }
+    let mut next = [false; 4];
+    next[index] = true;
+    next
+}
+
 pub fn with_channels(base: &RgbaImage, channels: [bool; 4]) -> RgbaImage {
     if channels == [true; 4] {
         return base.clone();
+    }
+    // 单独看 A（alpha）时摊平成灰度蒙版（白=不透明、黑=透明），不然全黑底根本看不出形状。
+    if channels == [false, false, false, true] {
+        let mut out = base.clone();
+        for pixel in out.pixels_mut() {
+            let a = pixel.0[3];
+            *pixel = Rgba([a, a, a, 255]);
+        }
+        return out;
     }
     let mut out = base.clone();
     for pixel in out.pixels_mut() {
@@ -403,6 +426,18 @@ mod tests {
         let no_alpha = with_channels(&base, [true, true, true, false]);
         assert_eq!(no_alpha.get_pixel(0, 0).0[3], 255);
         assert_eq!(with_channels(&base, [true; 4]).get_pixel(0, 0).0, [10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn right_click_solo_isolates_channels_and_exports_grayscale_alpha() {
+        assert_eq!(toggle_solo([true; 4], 0), [true, false, false, false]);
+        assert_eq!(toggle_solo([true, false, false, false], 0), [true; 4]);
+        assert_eq!(toggle_solo([true, false, false, false], 2), [false, false, true, false]);
+        let base = RgbaImage::from_pixel(1, 1, Rgba([10, 20, 30, 77])); // BGRA
+        assert_eq!(with_channels(&base, toggle_solo([true; 4], 0)).get_pixel(0, 0).0, [0, 0, 30, 255]);
+        assert_eq!(with_channels(&base, toggle_solo([true; 4], 1)).get_pixel(0, 0).0, [0, 20, 0, 255]);
+        assert_eq!(with_channels(&base, toggle_solo([true; 4], 2)).get_pixel(0, 0).0, [10, 0, 0, 255]);
+        assert_eq!(with_channels(&base, toggle_solo([true; 4], 3)).get_pixel(0, 0).0, [77, 77, 77, 255]);
     }
     #[test]
     fn write_pixels_copies_or_overwrites_the_source() {

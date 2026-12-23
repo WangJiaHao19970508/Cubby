@@ -66,7 +66,7 @@ pub(super) struct Editor {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Mark {
-    id: u64,
+    pub(super) id: u64,
     pos: XY,
     kind: Kind,
 }
@@ -164,7 +164,7 @@ impl Mark {
         )
     }
 
-    fn hit(&self, (x, y): XY, zoom: f32) -> bool {
+    pub(super) fn hit(&self, (x, y): XY, zoom: f32) -> bool {
         let (l, t, w, h) = self.rect();
         let pad = 5. / zoom;
         if x < l - pad || x > l + w + pad || y < t - pad || y > t + h + pad {
@@ -209,6 +209,23 @@ impl canvas::CanvasDoc {
         }
         id
     }
+    pub(super) fn paste_text(&mut self,text:&str, pos:XY) -> HashSet<u64> {
+        let mut selected=HashSet::new();
+        for (i,line) in text.lines().enumerate() {
+            if line.trim().is_empty() {continue;}
+            let id=self.next_id();
+            self.marks.push(Mark{id,pos:(pos.0,pos.1+i as f32*42.),kind:Kind::Text(line.into())});
+            selected.insert(id);
+        }
+        selected
+    }
+
+    pub(super) fn retain_selection(&mut self,cards:&HashSet<PathBuf>,marks:&HashSet<u64>,branch:bool) {
+        let ids=if branch {self.branch_ids(marks)} else {marks.clone()};
+        self.items.retain(|i|cards.contains(&i.path));
+        self.marks.retain(|m|ids.contains(&m.id));
+    }
+
     pub(super) fn all_marks(&self) -> HashSet<u64> {
         self.marks.iter().map(|m| m.id).collect()
     }
@@ -676,12 +693,12 @@ impl Root {
                         .clamp((y + h - (vh - 20.) / z).min(y - 16. / z), y - 16. / z);
                 }
             }
-            self.save_canvas(CanvasTarget::Board);
+            self.persist_board(cx);
         }
         cx.notify();
     }
 
-    pub(super) fn mark_down(&mut self, e: &MouseDownEvent, cx: &mut Context<Self>) -> bool {
+    pub(super) fn mark_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.finish_inline(cx);
         let mouse = (f32::from(e.position.x), f32::from(e.position.y));
         let doc = &self.canvas.board;
@@ -729,7 +746,7 @@ impl Root {
                 self.canvas.canvas_drag = Some(CanvasDrag::Erase { last: pos });
                 self.canvas.canvas_press = Some((mouse.0, mouse.1, true));
                 cx.stop_propagation();
-                cx.notify();
+                window.refresh();
                 return true;
             }
             let id = doc.next_id();
@@ -753,7 +770,7 @@ impl Root {
             self.canvas.canvas_press = Some((mouse.0, mouse.1, true));
         }
         cx.stop_propagation();
-        cx.notify();
+        window.refresh();
         true
     }
 
@@ -1043,14 +1060,14 @@ impl Root {
             .occlude()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                cx.listener(move |s, e: &MouseDownEvent, window, cx| {
                     let doc = &mut s.canvas.board;
                     let left = if vh < 410. { 50. } else { 10. };
                     doc.pan_x = (f32::from(e.position.x) - left - ox) / scale - view.0 * 0.5;
                     doc.pan_y =
                         (f32::from(e.position.y) - vh + 10. + height - oy) / scale - view.1 * 0.5;
                     cx.stop_propagation();
-                    cx.notify();
+                    window.refresh();
                 }),
             );
         for item in &doc.items {
@@ -1157,8 +1174,8 @@ impl Root {
                     .hover(|d| d.bg(rgba(0xffffff32)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                            if s.mark_down(e, cx) {
+                        cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                            if s.mark_down(e, window, cx) {
                                 return;
                             }
                             s.board_toggle_video(path.clone(), cx);
@@ -1192,8 +1209,8 @@ impl Root {
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                        if s.mark_down(e, cx) {
+                    cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                        if s.mark_down(e, window, cx) {
                             return;
                         }
                         let part =
@@ -1241,8 +1258,8 @@ impl Root {
                 .cursor_pointer()
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|s, e: &MouseDownEvent, _, cx| {
-                        if s.mark_down(e, cx) {
+                    cx.listener(|s, e: &MouseDownEvent, window, cx| {
+                        if s.mark_down(e, window, cx) {
                             return;
                         }
                         s.board_player_close(cx);
@@ -1266,6 +1283,10 @@ pub(super) fn paint_export(
         return Ok(());
     }
     let (w, h) = dst.dimensions();
+    // tiny-skia blends premultiplied colours. PNG uses straight alpha.
+    for p in dst.pixels_mut().filter(|p|p[3]!=255) {
+        for c in 0..3 {p[c]=((p[c] as u16*p[3] as u16+127)/255) as u8;}
+    }
     let mut pm =
         PixmapMut::from_bytes(dst.as_mut(), w, h).ok_or_else(|| anyhow::anyhow!("画布尺寸无效"))?;
     paths(marks, |pos, pts, color, width, alpha| {
@@ -1323,6 +1344,9 @@ pub(super) fn paint_export(
                 });
             }
         }
+    }
+    for p in dst.pixels_mut().filter(|p|p[3]!=0 && p[3]!=255) {
+        for c in 0..3 {p[c]=((p[c] as u32*255+p[3] as u32/2)/p[3] as u32).min(255) as u8;}
     }
     Ok(())
 }
@@ -1435,6 +1459,36 @@ mod tests {
         m.pos = (-50., -40.);
         assert!(m.hit((0., 10.), 2.));
         assert!(!m.hit((125., 125.), 2.));
+    }
+
+    #[::core::prelude::v1::test]
+    fn selection_mixes_cards_topics_text_and_translucent_ink() {
+        let dir=tempfile::tempdir().unwrap();
+        let dest=dir.path().join("selection.png");
+        let file=dir.path().join("a.png");
+        image::RgbaImage::from_pixel(20,20,image::Rgba([11,151,41,255])).save(&file).unwrap();
+        let mut doc=canvas::CanvasDoc::default();
+        doc.add(file.clone(),0.,0.,20.);
+        doc.add(dir.path().join("unselected.png"),2000.,2000.,20.);
+        doc.marks=vec![topic(1,None,(0.,40.)),topic(2,Some(1),(180.,40.)),topic(3,None,(5000.,5000.)),
+            Mark{id:4,pos:(10.,100.),kind:Kind::Stroke{color:INKS[0],points:vec![(0.,0.),(100.,0.)],width:8.,marker:true}}];
+        let mut branch=doc.clone();
+        branch.retain_selection(&HashSet::new(),&HashSet::from([1]),true);
+        assert_eq!(branch.all_marks(),HashSet::from([1,2]));
+        let mut selected=doc.paste_text("粘贴文字",(200.,120.));
+        selected.extend([1,2,4]);
+        doc.retain_selection(&HashSet::from([file.clone()]),&selected,false);
+        assert_eq!(doc.items.len(),1);
+        assert_eq!(doc.marks.len(),4);
+        let pieces=[canvas::ExportPiece{path:file,x:0.,y:0.,w:20.,h:20.,rot:0.,flip_h:false,flip_v:false}];
+        let (w,h)=canvas::compose_png(&pieces,&doc.marks,&dest,true).unwrap();
+        assert!(w<640 && h<400);
+        let img=image::open(dest).unwrap().into_rgba8();
+        assert_eq!(img.get_pixel(5,5).0,[11,151,41,255]);
+        assert_eq!(img.get_pixel(110,10)[3],0);
+        let ink=img.get_pixel(90,200);
+        assert!(ink[0]>245 && ink[3]==100);
+        assert!(img.pixels().any(|p|p.0==[114,153,206,255]));
     }
 
     #[::core::prelude::v1::test]

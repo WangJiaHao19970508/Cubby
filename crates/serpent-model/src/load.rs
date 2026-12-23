@@ -39,6 +39,9 @@ pub fn load(path: &Path) -> Result<Mesh, String> {
     if mesh.triangles.is_empty() {
         return Err("模型里没有三角面".to_string());
     }
+    if ext == "obj" && mesh.has_uvs() {
+        crate::pbr::match_obj_albedo(path, &mut mesh);
+    }
     // 先补法线再分析，警告里才不会出现「缺法线」这种已经被修掉的假问题。
     mesh.ensure_normals();
     mesh.analyze();
@@ -96,6 +99,8 @@ fn load_obj(data: &[u8]) -> Result<Mesh, String> {
                     .unwrap_or_else(|| {
                         mesh.materials.push(Material {
                             name: name.clone(),
+                            // OBJ usemtl only names the material, it does not specify a gloss finish.
+                            roughness: 0.75,
                             ..Material::default()
                         });
                         mesh.materials.len() - 1
@@ -117,7 +122,11 @@ fn load_obj(data: &[u8]) -> Result<Mesh, String> {
                             .unwrap_or([0.0; 3]);
                         mesh.positions.push(p);
                         match ti.and_then(|t| resolve_index(t, uvs.len())) {
-                            Some(i) => mesh.uvs.push(uvs[i as usize]),
+                            Some(i) => {
+                                // OBJ 的 v 从底部向上，图像采样的 v 从顶部向下。
+                                let [u,v] = uvs[i as usize];
+                                mesh.uvs.push([u,1.-v]);
+                            },
                             None => {
                                 all_uv = false;
                                 mesh.uvs.push([0.0, 0.0]);
@@ -556,4 +565,21 @@ pub fn triangle_normal(mesh: &Mesh, triangle: usize) -> [f32; 3] {
         return [0.0, 1.0, 0.0];
     };
     normalize(face_normal(a, b, c))
+}
+
+#[test]
+fn obj_maps_follow_material_and_image_origin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tex = tmp.path().join("tex");
+    std::fs::create_dir(&tex).unwrap();
+    let path = tmp.path().join("test.obj");
+    std::fs::write(&path,"v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0.2 0.25\nusemtl A\nf 1/1 2/1 3/1\nusemtl B\nf 3/1 2/1 1/1").unwrap();
+    for (name,value) in [("a.png",10),("b.png",80)] {
+        image::RgbImage::from_pixel(2,2,image::Rgb([value,0,0])).save(tex.join(name)).unwrap();
+    }
+    let mesh=load(&path).unwrap();
+    assert_eq!(mesh.uvs[0],[0.2,0.75]);
+    for (i,value) in [10,80].into_iter().enumerate() {
+        assert_eq!(mesh.material_of(i).unwrap().texture.as_ref().unwrap().pixels[0],value);
+    }
 }

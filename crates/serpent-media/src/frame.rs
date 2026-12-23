@@ -77,7 +77,7 @@ fn extract_frame(
     command
         .arg("-i")
         .arg(source)
-        .args(["-frames:v", "1", "-an", "-sn", "-dn"]);
+        .args(["-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn"]);
     if let Some(edge) = scale_edge {
         // `iw*sar`：非方像素（DV / 老 MPEG 那种变形素材）按像素宽高比横向拉伸，
         // 出来的才是「看到的样子」；`setsar=1` 标记成方像素，免得下游再按 SAR 拉一次。
@@ -229,7 +229,8 @@ pub fn save_video_frame(source: &Path, at_seconds: f64, out: &Path) -> Result<()
     command
         .arg("-i")
         .arg(source)
-        .args(["-frames:v", "1", "-an", "-sn", "-dn", "-f", "image2"])
+        // 与播放器一致。旧水印文件有两条视频流，自动选流可能选中未合成的原片。
+        .args(["-map", "0:v:0", "-frames:v", "1", "-an", "-sn", "-dn", "-f", "image2"])
         .arg(out)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());

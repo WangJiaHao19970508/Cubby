@@ -46,6 +46,43 @@ fn ensure_ole() {
     });
 }
 
+// 配置目录经 canonicalize 后带扩展路径前缀，Shell PIDL 要用普通盘符或 UNC 路径。
+fn shell_path(path: &Path) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else { return path.to_owned() };
+    let mut plain = match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => PathBuf::from(format!("{}:\\", drive as char)),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut base = PathBuf::from(r"\\");
+            base.push(server);
+            base.push(share);
+            base
+        }
+        _ => return path.to_owned(),
+    };
+    for c in parts {
+        if let Component::Normal(name) = c { plain.push(name); }
+    }
+    plain
+}
+
+#[cfg(test)]
+#[test]
+fn download_drag_uses_real_shell_paths() {
+    assert_eq!(shell_path(Path::new(r"\\?\UNC\host\share\下载\a.png")), Path::new(r"\\host\share\下载\a.png"));
+    let dir=std::env::temp_dir().join(format!("cubby-下载-{}",std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path=dir.join("素材.png");
+    std::fs::write(&path,b"test").unwrap();
+    let canon=path.canonicalize().unwrap();
+    assert_eq!(shell_path(&canon),path);
+    let (_,n)=data_object(&[canon]).unwrap();
+    assert_eq!(n,1);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+}
+
 fn wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
@@ -75,6 +112,7 @@ pub fn data_object(paths: &[PathBuf]) -> Result<(IDataObject, usize), String> {
     // `SHCreateDataObject` 内部要建 COM 对象，线程没初始化过 COM 会直接报
     // 「尚未调用 CoInitialize」。拖放和剪贴板两条路都要先过这里，所以在这里保证。
     ensure_ole();
+    let paths: Vec<_> = paths.iter().map(|path| shell_path(path)).collect();
     let first = paths.first().ok_or_else(|| "没有要交出去的文件".to_string())?;
     let parent = first
         .parent()

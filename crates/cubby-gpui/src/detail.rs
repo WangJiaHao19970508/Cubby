@@ -300,14 +300,28 @@ pub enum ConvertTarget {
     Jpeg,
     Tiff,
     Bmp,
+    Tx,
+    NormalRg,
+    NormalRgFlip,
+    NormalFlip,
 }
 
 impl ConvertTarget {
-    pub const ALL: [Self;5] = [Self::Png, Self::Jpeg, Self::Webp, Self::Tiff, Self::Bmp];
+    pub const ALL: [Self;6] = [Self::Png, Self::Jpeg, Self::Webp, Self::Tiff, Self::Bmp, Self::Tx];
+    pub const NORMAL: [Self;3] = [Self::NormalRg, Self::NormalRgFlip, Self::NormalFlip];
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Self::NormalRg => "_normal",
+            Self::NormalRgFlip => "_flipG_normal",
+            Self::NormalFlip => "_flipG",
+            _ => "",
+        }
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Png => "PNG", Self::Webp => "WebP",
-            Self::Jpeg => "JPG", Self::Tiff => "TIFF", Self::Bmp => "BMP",
+            Self::Jpeg => "JPG", Self::Tiff => "TIFF", Self::Bmp => "BMP", Self::Tx => "TX",
+            Self::NormalRg => "黄绿转蓝", Self::NormalRgFlip => "转蓝并反转 G", Self::NormalFlip => "仅反转 G",
         }
     }
 
@@ -315,18 +329,104 @@ impl ConvertTarget {
         match self {
             ConvertTarget::Png => "png",
             ConvertTarget::Webp => "webp",
-            Self::Jpeg => "jpg", Self::Tiff => "tiff", Self::Bmp => "bmp",
+            Self::Jpeg => "jpg", Self::Tiff => "tiff", Self::Bmp => "bmp", Self::Tx => "tx",
+            Self::NormalRg | Self::NormalRgFlip | Self::NormalFlip => "png",
         }
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct Resize {
+    pub width: u32,
+    pub height: u32,
+    pub mode: u8, // 适应、填充、拉伸
+    pub shrink_only: bool,
+}
+
+impl Resize {
+    pub fn output(self, w:u32, h:u32) -> (u32,u32) {
+        let (mut x,mut y)=(self.width,self.height);
+        if self.mode==0 {
+            let scale=(x as f64/w as f64).min(y as f64/h as f64);
+            x=(w as f64*scale).round().max(1.) as u32;
+            y=(h as f64*scale).round().max(1.) as u32;
+        }
+        if self.shrink_only && (x>w || y>h) { return (w,h); }
+        (x,y)
+    }
+}
+
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn resize_copies_preserve_source_and_dimensions() {
+    let source=std::env::temp_dir().join(format!("cubby-resize-{}.png",std::process::id()));
+    image::RgbaImage::new(80,40).save(&source).unwrap();
+    let mut rule=Resize{width:24,height:24,mode:0,shrink_only:false};
+    for (mode,expected) in [(0,(24,12)),(1,(24,24)),(2,(24,24))] {
+        rule.mode=mode;
+        let (out,_)=convert_sized(&source,ConvertTarget::Png,Some(rule)).unwrap();
+        assert_ne!(source,out);
+        assert_eq!(image::image_dimensions(&out).unwrap(),expected);
+        std::fs::remove_file(out).unwrap();
+    }
+    rule.shrink_only=true;
+    assert_eq!(rule.output(12,10),(12,10));
+    assert_eq!(image::image_dimensions(&source).unwrap(),(80,40));
+    std::fs::remove_file(source).unwrap();
+}
+
 /// 转换结果：新文件路径 + 给用户看的一句话。
 pub fn convert_image(source: &Path, target: ConvertTarget) -> Result<(PathBuf, String), String> {
-    let mut image = if render::ext_of(source) == "svg" {
+    convert_sized(source,target,None)
+}
+
+pub fn convert_sized(source:&Path, mut target:ConvertTarget, resize:Option<Resize>) -> Result<(PathBuf,String),String> {
+    let mut image = if render::ext_of(source) == "tx" {
+        // Read the top mip. The custom decoder handles shared JPEG tables,
+        // the regular reader handles other TIFF compression and EXR containers.
+        serpent_thumb::tx::decode(source,u32::MAX).or_else(|tx_error|
+            serpent_thumb::decode_oriented(source).map_err(|e|format!("TX 解码失败：{tx_error} · {e}")))?
+    } else if render::ext_of(source) == "svg" {
         image::DynamicImage::ImageRgba8(crate::tile::decode_source(source).map_err(|e| e.to_string())?)
     } else {
         serpent_thumb::decode_oriented(source).map_err(|e|format!("解码失败：{e}"))?
     };
+    let mut suffix=target.suffix().to_string();
+    if ConvertTarget::NORMAL.contains(&target) {
+        let mut pixels=image.into_rgba8();
+        for p in pixels.pixels_mut() {
+            if target!=ConvertTarget::NormalRg { p[1]=255-p[1]; }
+            if target!=ConvertTarget::NormalFlip {
+                let x=p[0] as f32/127.5-1.;
+                let y=p[1] as f32/127.5-1.;
+                let len=x.hypot(y);
+                if len>1. {
+                    p[0]=((x/len+1.)*127.5).round() as u8;
+                    p[1]=((y/len+1.)*127.5).round() as u8;
+                }
+                p[2]=((1.+(1.-x*x-y*y).max(0.).sqrt())*127.5).round() as u8;
+            }
+        }
+        image=image::DynamicImage::ImageRgba8(pixels);
+    }
+    if let Some(rule)=resize {
+        target=match render::ext_of(source).as_str() {
+            "jpg"|"jpeg"=>ConvertTarget::Jpeg, "webp"=>ConvertTarget::Webp,
+            "bmp"=>ConvertTarget::Bmp,"tif"|"tiff"=>ConvertTarget::Tiff,_=>ConvertTarget::Png,
+        };
+        let (w,h)=(image.width(),image.height());
+        let (x,y)=rule.output(w,h);
+        if x==0 || y==0 || x as u64*y as u64>100_000_000 {return Err("输出尺寸超出限制".into());}
+        suffix=format!("_{x}x{y}");
+        if (x,y)!=(w,h) {
+            if rule.mode==1 {
+                let cw=((h as u64*x as u64/y as u64).max(1).min(w as u64)) as u32;
+                let ch=((w as u64*y as u64/x as u64).max(1).min(h as u64)) as u32;
+                image=image.crop_imm((w-cw)/2,(h-ch)/2,cw,ch);
+            }
+            image=image.resize_exact(x,y,image::imageops::FilterType::Lanczos3);
+        }
+    }
     if matches!(target,ConvertTarget::Jpeg | ConvertTarget::Bmp) {
         let mut rgba = image.into_rgba8();
         for p in rgba.pixels_mut() {
@@ -338,6 +438,7 @@ pub fn convert_image(source: &Path, target: ConvertTarget) -> Result<(PathBuf, S
     let dir = source.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
     let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
     // 目标已存在就加 `_1`、`_2`…，不覆盖原文件也不覆盖别人转出来的。
+    let stem=format!("{stem}{suffix}");
     let mut out = dir.join(format!("{stem}.{}", target.ext()));
     let mut index = 1;
     while out.exists() || out == source {
@@ -345,7 +446,20 @@ pub fn convert_image(source: &Path, target: ConvertTarget) -> Result<(PathBuf, S
         index += 1;
     }
     let result = match target {
-        ConvertTarget::Png => image.save_with_format(&out, image::ImageFormat::Png),
+        ConvertTarget::Tx => {
+            let tmp=tempfile::Builder::new().prefix(".cubby-tmp-").tempdir_in(dir).map_err(|e|e.to_string())?;
+            let file=tmp.path().join("texture.tx");
+            crate::tx_export::write(&file,image).map_err(|e|format!("TX 写入失败：{e}"))?;
+            std::fs::rename(file,&out).map_err(|e|format!("TX 保存失败：{e}"))?;
+            Ok(())
+        },
+        ConvertTarget::NormalRg | ConvertTarget::NormalRgFlip | ConvertTarget::NormalFlip |
+        ConvertTarget::Png => {
+            if matches!(image,image::DynamicImage::ImageRgb32F(_)|image::DynamicImage::ImageRgba32F(_)) {
+                image=image::DynamicImage::ImageRgba16(image.into_rgba16());
+            }
+            image.save_with_format(&out, image::ImageFormat::Png)
+        },
         ConvertTarget::Webp => image.to_rgba8().save_with_format(&out, image::ImageFormat::WebP),
         ConvertTarget::Jpeg => image.save_with_format(&out,image::ImageFormat::Jpeg),
         ConvertTarget::Tiff => image.save_with_format(&out,image::ImageFormat::Tiff),
@@ -399,6 +513,21 @@ mod tests {
     }
 
     #[test]
+    fn normal_conversion_preserves_alpha_and_source() {
+        let temp=tempfile::tempdir().unwrap();
+        let src=temp.path().join("map.png");
+        image::RgbaImage::from_pixel(3,2,image::Rgba([128,204,0,80])).save(&src).unwrap();
+        for (mode,expected) in [(ConvertTarget::NormalRg,[128,204,229,80]),(ConvertTarget::NormalRgFlip,[128,51,229,80]),(ConvertTarget::NormalFlip,[128,51,0,80])] {
+            let out=convert_image(&src,mode).unwrap().0;
+            let got=image::open(&out).unwrap().to_rgba8();
+            assert_eq!(got.dimensions(),(3,2));
+            assert_eq!(got[ (0,0) ].0,expected);
+            assert_ne!(out,convert_image(&src,mode).unwrap().0);
+        }
+        assert_eq!(image::open(src).unwrap().to_rgba8()[(0,0)].0,[128,204,0,80]);
+    }
+
+    #[test]
     fn stats_of_flat_color() {
         let (palette, stats) = stats_of(&flat(10, 10, [255, 0, 0]));
         assert_eq!(stats.pixels, 100);
@@ -431,7 +560,7 @@ mod tests {
         image::RgbaImage::new(8,6).save(&src).unwrap();
         for fmt in ConvertTarget::ALL {
             let (out,_) = convert_image(&src,fmt).unwrap();
-            let decoded = image::open(out).unwrap().to_rgba8();
+            let decoded = image::ImageReader::open(out).unwrap().with_guessed_format().unwrap().decode().unwrap().to_rgba8();
             assert_eq!(decoded.dimensions(),(8,6));
             if fmt==ConvertTarget::Jpeg {assert!(decoded.get_pixel(0,0)[0]>250);}
         }

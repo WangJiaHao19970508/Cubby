@@ -1,10 +1,13 @@
-#![recursion_limit = "2048"]
+﻿#![recursion_limit = "2048"]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod backend;
 mod i18n;
 use i18n::tr;
+mod control;
 mod capture;
 mod detail;
+mod tx_export;
+mod substance;
 mod extension;
 mod commands;
 mod audio_viz;
@@ -12,6 +15,7 @@ mod cry;
 mod dedupe;
 // 参考画布：自由摆放的文件卡片，目录画布 + 可保存的悬浮画布共用一套数据。
 mod canvas;
+mod clipboard_import;
 mod markup;
 mod dnd;
 use dnd::DropTarget;
@@ -65,6 +69,7 @@ mod sequence;
 mod spinner;
 mod theme;
 mod win;
+mod tray;
 // 界面线程看门狗：卡死时先催、催不回来就自愈重启（用户 2026-12-10：后台放久了唤醒不起来）。
 mod watchdog;
 
@@ -188,10 +193,21 @@ struct BatchRenameUi {
 
 /// 正在跑的那一个导出任务：句柄 + 状态栏 / 进度条要显示的东西。
 struct ExportTask {
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: Arc<control::Control>,
     rx: std::sync::mpsc::Receiver<export::Event>,
     /// 输出文件名（状态栏和进度浮层用）。
     name: String,
+    ratio: f32,
+    text: String,
+}
+
+/// 正在跑的那一个视频导出任务（内部是一个串行队列：一个视频转完自动接着下一个）。
+struct VideoExportTask {
+    cancel: Arc<control::Control>,
+    rx: std::sync::mpsc::Receiver<export::BatchEvent>,
+    /// 输出文件名或「共 N 个视频」（状态栏和进度浮层用）。
+    name: String,
+    /// 整批总进度（0..1）。
     ratio: f32,
     text: String,
 }
@@ -297,7 +313,7 @@ struct WatermarkUi {
     base_key: Option<PathBuf>,
     base_rx: Option<std::sync::mpsc::Receiver<Result<(image::RgbaImage, (u32, u32)), String>>>,
     rx: Option<std::sync::mpsc::Receiver<watermark::Event>>,
-    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cancel: Arc<control::Control>,
     started: Instant,
     elapsed: f64,
     /// 预览图的实际绘图区（prepaint 量到）：拖动水印按它换算归一化坐标。
@@ -949,6 +965,8 @@ struct MenuState {
     language_open: bool,
     preview_link: bool,
     brand_menu: bool,
+    /// 品牌菜单里「从其他软件导入」的二级菜单是否展开。
+    brand_import: bool,
     appearance: Option<(AppearTarget, Point<Pixels>)>,
     /// 「更换图标」网格里当前悬停的那一颗（名字）。靠它把 `kubai::element` 的
     /// `open` 打成 true —— 悬停就切到第二帧，移开再插值回来（用户 2026-11-21）。
@@ -1048,6 +1066,8 @@ struct ThumbState {
 
 /// ProbeState: state group extracted from Root (god-object split).
 struct ProbeState {
+    #[cfg(debug_assertions)]
+    root_frames:u64,
     /// 探针用：自动取色只触发一次。
     probed_pick: bool,
     /// 探针用：进度列表只自动打开一次。
@@ -1240,8 +1260,8 @@ struct ScanState {
     dupes_running: bool,
     dupes_tx: mpsc::Sender<Vec<Vec<PathBuf>>>,
     dupes_rx: mpsc::Receiver<Vec<Vec<PathBuf>>>,
-    import_tx: mpsc::Sender<ImportReport>,
-    import_rx: mpsc::Receiver<ImportReport>,
+    import_tx: mpsc::Sender<ImportEvent>,
+    import_rx: mpsc::Receiver<ImportEvent>,
     /// 目录扫描结果：(代次, 后面还有没有后续批次, 条目)。
     /// 「开启显示子文件夹内容」时先发一批直接子项、再发递归摊平后的全量，
     /// 否则根目录上万文件要等十几秒，中间整个内容区都是空的。
@@ -1326,7 +1346,19 @@ struct WallView {
 impl Default for WallView {
     fn default()->Self {Self {x:12.,y:12.,zoom:1.,gap:8.,drag:None}}
 }
+struct WallDrag {
+    page: String,
+    // 使用按下时的实际卡片位置，避免拖动过程中因缩略图加载而跳位。
+    starts: std::collections::HashMap<PathBuf, (f32, f32)>,
+}
 impl WallView {
+    fn world(&self,x:f32,y:f32)->(f32,f32) {
+        ((x-self.x)/self.zoom,(y-self.y)/self.zoom)
+    }
+    fn delta(&self,start:Point<Pixels>,end:Point<Pixels>)->(f32,f32) {
+        (f32::from(end.x-start.x)/self.zoom,f32::from(end.y-start.y)/self.zoom)
+    }
+
     fn pan_to(&mut self, button: Option<MouseButton>, position: Point<Pixels>) -> bool {
         let Some(prev) = self.drag.take() else { return false };
         if button != Some(MouseButton::Middle) { return false; }
@@ -1360,6 +1392,13 @@ fn wall_pan_requires_middle_button() {
 }
 #[cfg(test)]
 #[core::prelude::v1::test]
+fn wall_drag_respects_pan_and_zoom() {
+    let v=WallView {x:-120.,y:70.,zoom:2.5,..Default::default()};
+    assert_eq!(v.world(130.,20.), (100.,-20.));
+    assert_eq!(v.delta(point(px(401.),px(300.)),point(px(351.),px(325.))),(-20.,10.));
+}
+#[cfg(test)]
+#[core::prelude::v1::test]
 fn wall_zoom_preserves_cursor_anchor() {
     let mut v=WallView::default();
     v.zoom_at(401.,235.,2.);
@@ -1371,6 +1410,7 @@ fn wall_zoom_preserves_cursor_anchor() {
 /// GridState: state group extracted from Root (god-object split).
 struct GridState {
     wall: WallView,
+    wall_drag: Option<WallDrag>,
     was_wall: bool,
     wall_snap: bool,
     /// 内容区滚动视口的窗口坐标（prepaint 量到），框选换算内容坐标要用。
@@ -1524,11 +1564,12 @@ struct TrashState {
 /// ExportState: state group extracted from Root (god-object split).
 struct ExportState {
     /// 右键「导出视频…」的选项弹窗；确认后进 `export_task`。
-    export_draft: Option<export::Draft>,
+    export_draft: Option<export::VideoBatch>,
+    resize: Option<SizeFields>,
     convert: Option<(Vec<PathBuf>, detail::ConvertTarget)>,
     convert_progress: Option<(usize,usize)>,
-    /// 正在跑的那一个转码任务（ffmpeg 在后台线程，进度走 channel）。
-    export_task: Option<ExportTask>,
+    /// 正在跑的那一个视频导出任务（内部串行依次转码，进度走 channel）。
+    export_task: Option<VideoExportTask>,
     /// 右键「转换音频…」的选项弹窗；确认后进 `audio_task`。
     audio_draft: Option<export::AudioDraft>,
     /// 正在跑的音频转换任务（和视频导出各占一个槽，互不排队）。
@@ -1572,8 +1613,17 @@ struct Root {
     subscriptions: Vec<Subscription>,
     /// 是否已经设置了配置目录（未设置时收藏 / 标签 / 回收站都不可用）。
     config_ready: bool,
+    /// 从其他软件导入时选择目标文件夹的弹窗（只选目录，不选文件）。
+    import_target: Option<ImportTargetDialog>,
+    /// 启动欢迎界面（启动时按 `settings.show_welcome` 打开；设置里也能立即打开）。
+    welcome_open: bool,
+    /// 欢迎页里操作插件安装后的就地提示（状态文字在顶栏，被遮罩挡住时这里能直接看到）。
+    welcome_hint: Option<String>,
     /// 浏览器抓取接收端（0.1.300）：后台 HTTP 线程把保存 / 失败事件送回来。
     capture_rx: Option<mpsc::Receiver<capture::Event>>,
+    convert_control: Arc<control::Control>,
+    thumb_control: Arc<control::Control>,
+    downloads: std::collections::BTreeMap<u64, capture::Transfer>,
     capture_port: Option<u16>,
     capture_dir: Option<PathBuf>,
     /// 浏览器扩展安装（0.1.301）：已部署到固定目录的扩展路径 + 本机装了的浏览器。
@@ -1597,6 +1647,10 @@ struct Root {
     /// 主窗句柄（每帧从 `window` 抄一份）：Esc / 关预览这些「手上没有 window」的地方
     /// 也要能退出全屏。
     main_hwnd: isize,
+    /// 系统托盘工作线程句柄（`settings.tray_icon` 开启时存在）。
+    tray: Option<tray::TrayHandle>,
+    /// 已从托盘菜单选择「退出」，此时 WM_CLOSE 不再拦截转托盘。
+    tray_quit: bool,
     viewer: ViewerState,
     canvas: CanvasState,
     /// 「有窗口被关掉」的全局订阅：弹窗 / 画布 / 拼贴用完系统的 ✕ 之后，
@@ -1617,6 +1671,7 @@ struct Root {
     fit_font: gpui::Font,
     selection: selection::Selection,
     clipboard: Option<(Vec<PathBuf>, bool)>,
+    clipboard_sequence: u32,
     /// 详情面板增强（0.1.312）：直方图/色板的解码缓存与焦点的输入框。
     detail_state: DetailState,
 }
@@ -1960,6 +2015,7 @@ impl Root {
         let config_ready = configured.is_some();
         let root = configured.unwrap_or_else(|| std::env::temp_dir().join("cubby-gpui-noconfig"));
         let store = Store::open(root).expect("无法加载独立 GPUI 配置，未改动旧配置");
+        let welcome_open = store.settings.show_welcome;
         // 用户换过的 LUT 参考图必须在**第一张 `.cube` 缩略图算出来之前**灌进去，
         // 否则首屏那几张会是内置图的预览，得等换一次图才纠正。
         if let Some(path) = store.settings.lut_reference.as_deref() {
@@ -2058,6 +2114,7 @@ impl Root {
         let mut root = Self {
             selection: Default::default(),
             clipboard: None,
+            clipboard_sequence: 0,
         job: JobState {
             op_tx: op_tx,
             op_rx: op_rx,
@@ -2102,7 +2159,12 @@ impl Root {
         },
             subscriptions: vec![],
             config_ready,
+            import_target: None,
+            welcome_open,
+            welcome_hint: None,
             capture_rx: None,
+            thumb_control: Default::default(), convert_control:Default::default(),
+            downloads: Default::default(),
             capture_port: None,
             capture_dir: None,
             extension_dir: extension::deployed(),
@@ -2129,6 +2191,7 @@ impl Root {
             language_open: false,
             preview_link: false,
             brand_menu: false,
+            brand_import: false,
             appearance: None,
             icon_hover: None,
             menu_owner: 0,
@@ -2151,6 +2214,8 @@ impl Root {
             filter_menu: None,
         },
         probe: ProbeState {
+            #[cfg(debug_assertions)]
+            root_frames:0,
             probed_pick: false,
             probed_progress: false,
             probed_dnd: false,
@@ -2249,6 +2314,7 @@ impl Root {
         },
         grid_state: GridState {
             wall: WallView::default(),
+            wall_drag: None,
             was_wall: false, wall_snap: false,
             grid_view: Rc::new(Cell::new(Bounds::default())),
             grid_hits: Vec::new(),
@@ -2317,7 +2383,7 @@ impl Root {
         },
         export_state: ExportState {
             export_draft: None,
-            convert: None, convert_progress: None,
+            resize:None, convert: None, convert_progress: None,
             export_task: None,
             audio_draft: None,
             audio_task: None,
@@ -2327,6 +2393,8 @@ impl Root {
             cry: cry::CryState::default(),
         },
             main_hwnd: 0,
+            tray: None,
+            tray_quit: false,
         viewer: ViewerState {
             model_owner: None, parked: Default::default(),
             media_fullscreen: false,
@@ -2490,6 +2558,7 @@ impl Root {
             root.status_bad = false;
         }
         root.reload(cx);
+        root.sync_tray_icon();
         if config_ready {
             root.start_capture(cx);
         }
@@ -2641,6 +2710,8 @@ impl Root {
         }
         for event in events {
             match event {
+                capture::Event::Progress(id, task) => { self.downloads.insert(id, task); }
+                capture::Event::Finished(id) => { self.downloads.remove(&id); }
                 capture::Event::Saved { path, bytes, dedup, .. } => {
                     let name = path
                         .file_name()
@@ -2654,8 +2725,8 @@ impl Root {
                     self.status_bad = false;
                 }
                 capture::Event::Failed { name, error } => {
-                    self.status = format!("抓取失败（{name}）：{error}");
-                    self.status_bad = true;
+                    self.status_bad=error!="已取消下载";
+                    self.status=if self.status_bad {format!("抓取失败（{name}）：{error}")} else {format!("已取消下载 · {name}")};
                 }
             }
         }
@@ -2958,6 +3029,20 @@ impl Root {
     /// 把一批扫描结果真正应用到界面（加载动画最短展示期结束后调用）。
     fn apply_scan_result(&mut self, result: (usize, bool, Result<Vec<Entry>, String>), cx: &mut Context<Self>) {
         let (_g, more, payload) = result;
+        if !self.scan.loading && !more && self.nav.page==Page::Files {
+            if let Ok(entries)=payload {
+                self.nav.entries=entries;
+                self.apply_current_manual_order();
+                let live:HashSet<_>=self.nav.entries.iter().map(|e|&e.path).collect();
+                self.selection.paths.retain(|p|live.contains(p));
+                if self.nav.selected.as_ref().is_some_and(|p|!live.contains(p)) {
+                    self.nav.selected=None;
+                    self.viewer.media.close(cx);
+                    self.viewer.preview=false;
+                }
+                return;
+            }
+        }
         self.scan.loading = more;
         match payload {
             Ok(entries) => {
@@ -3035,6 +3120,7 @@ impl Root {
         self.drag.list_sort_springs.clear();
         self.grid_state.cell_animating = false;
         // 上一轮还没回来的缩略图请求一律作废（结果回来时按 `pending` 过滤掉）。
+        self.thumb_control=Default::default();
         self.thumb.pending.clear();
         self.tree_state.has_child.clear();
         self.nav.entries.clear();
@@ -3104,7 +3190,7 @@ impl Root {
             // 换目录要停掉旧的监视线程（内部会 join）—— 睡眠回来后句柄可能已经失效，
             // 这一步卡住就是「唤醒后点不动」的常见来源，给看门狗留个现场标记。
             watchdog::stage(watchdog::Stage::Watch);
-            self.scan.watch.retarget(&path);
+            self.scan.watch.retarget(&path, flat);
             watchdog::stage(watchdog::Stage::Reload);
             watchdog::set_current_dir(path.clone());
         }
@@ -3180,7 +3266,7 @@ impl Root {
                 send(Ok(entries), false);
                 return;
             }
-            send(Ok(entries.clone()), true);
+            if !quiet { send(Ok(entries.clone()), true); }
             // 「显示子文件夹内容」递归摊平后代文件，跳过目录联接，
             // 目录本身仍然只由「子文件夹」段负责，避免重复。
             let mut all = entries;
@@ -3211,7 +3297,8 @@ impl Root {
         let generation = self.thumb.generation;
         let page = self.nav.page;
         let path = self.nav.tabs[self.nav.active].path().to_owned();
-        self.spawn_scan(generation, page, true, path, Vec::new(), true);
+        self.scan.pending_first_result=None;
+        self.spawn_scan(generation, page, self.store.settings.show_folder_files, path, Vec::new(), true);
         cx.notify();
     }
     /// 文件任务结束后（删除 / 粘贴 / 导入 / 水印输出）**局部**更新列表。
@@ -3321,7 +3408,7 @@ impl Root {
         }
         // 摊平几万项的目录同步重读会卡一下，交回原来的异步重扫。
         if self.nav.entries.len() > 4000 {
-            self.reload(cx);
+            self.refresh_in_background(cx);
             return;
         }
         let dir = self.nav.tabs[self.nav.active].path().to_owned();
@@ -3513,7 +3600,12 @@ impl Root {
         // 看门狗心跳：这一拍能跑，就证明界面线程的任务队列没死。
         watchdog::beat();
         watchdog::stage(watchdog::Stage::Pump);
+        self.poll_tray(cx);
         self.pump_capture(cx);
+        // 读取各文件所在目录的隐藏元数据侧车（移动盘/别的电脑带来时自动合并进来）。
+        if self.store.sync_sidecars_for_entries(&self.nav.entries) {
+            cx.notify();
+        }
         // 睡眠唤醒 / 最小化还原 / 长时间后台切回：DirectComposition 上原来那一帧
         // 很可能已经丢了，而 GPUI 只在「有脏标记」且收到帧请求时才 draw + present。
         // 两步都要做：先打脏标记（`refresh_windows` 还会禁用 prepaint 缓存），
@@ -3522,9 +3614,27 @@ impl Root {
         // 标签让位动画（拖标签换位时其余标签平滑推挤）。
         self.animate_tab_slides(cx);
         let woke = win::take_wake_windows();
-        if !woke.is_empty() {
+        // Activating the floating board shouldn't rebuild every window twice.
+        let board_only = woke.len()==1 && self.board_hwnd(cx)==Some(woke[0]);
+        if board_only {
+            if let Some(board) = self.canvas.board_window {
+                let hwnd=woke[0];
+                let _=board.update(cx,|_,window,_|window.refresh());
+                win::post_repaint(hwnd);
+                cx.spawn(async move |_,cx| {
+                    cx.background_executor().timer(Duration::from_millis(600)).await;
+                    let _=board.update(cx,|_,window,_| {
+                        window.refresh();
+                        if !win::is_iconic(hwnd) {win::post_repaint(hwnd);}
+                    });
+                }).detach();
+            }
+        } else if !woke.is_empty() {
             cx.refresh_windows();
             for &hwnd in &woke {
+                if win::is_iconic(hwnd) { continue; }
+                // GPUI 还原时先装回帧回调，下一次尺寸同步才会更新交换链。
+                win::notify_resized(hwnd);
                 win::post_repaint(hwnd);
             }
             // DWM 重建 surface 有时晚一拍：0.6 秒后再催一次（同样是「脏标记 + 帧请求」）。
@@ -3533,7 +3643,7 @@ impl Root {
                 cx.background_executor().timer(Duration::from_millis(600)).await;
                 let _ = cx.update(|cx| cx.refresh_windows());
                 for hwnd in woke {
-                    win::post_repaint(hwnd);
+                    if !win::is_iconic(hwnd) { win::post_repaint(hwnd); }
                 }
             })
             .detach();
@@ -3591,10 +3701,12 @@ impl Root {
                 {
                     let had = self.menu.link_menu.is_some()
                         || self.menu.group_nest.is_some()
+                        || self.menu.brand_import
                         || self.menu.appearance.as_ref().is_some_and(|(t, _)| matches!(t, AppearTarget::Path(_)));
                     if had {
                         self.menu.link_menu = None;
                         self.menu.group_nest = None;
+                        self.menu.brand_import = false;
                         if self.menu.appearance.as_ref().is_some_and(|(t, _)| matches!(t, AppearTarget::Path(_))) {
                             self.menu.appearance = None;
                         }
@@ -3622,6 +3734,9 @@ impl Root {
             if tree_path_sub && self.menu.tree_menu.is_none() && self.menu.appearance.take().is_some() {
                 orphan = true;
             }
+            if !self.menu.brand_menu && std::mem::take(&mut self.menu.brand_import) {
+                orphan = true;
+            }
             if orphan {
                 self.menu.sub_close_at = None;
                 cx.notify();
@@ -3631,6 +3746,7 @@ impl Root {
         // 否则点一级别的项后 `sub_hovered` 残留 true，下一次悬停会误判成"指针还在卡片上"而不收。
         if self.menu.link_menu.is_none()
             && self.menu.group_nest.is_none()
+            && !self.menu.brand_import
             && !self.menu.appearance.as_ref().is_some_and(|(t, _)| matches!(t, AppearTarget::Path(_)))
             && self.menu.sub_hovered
         {
@@ -3992,8 +4108,9 @@ impl Root {
         // 目录监视都会报一次改动；跟着刷新会让整个网格一直闪（用户 2026-11-20
         // 「运行完成后再刷新该进度资源，要不一直闪」）。完成时各任务自己 reload 一次。
         let job_running = self.export_state.export_task.is_some()
+            || self.export_state.convert_progress.is_some()
             || self.export_state.watermark.as_ref().is_some_and(|wm| wm.running);
-        if self.nav.page == Page::Files && self.scan.watch.take_change() && !job_running {
+        if self.nav.page == Page::Files && !job_running && self.scan.watch.take_change() {
             // 外部改动（别的程序写入 / 我们刚删掉的文件）也只做差集，不整页闪。
             self.refresh_light(cx);
         }
@@ -4019,7 +4136,9 @@ impl Root {
             && !self.nav.entries.is_empty()
         {
             if let Some(entry) = self.nav.entries.iter().find(|e| !e.dir).cloned() {
-                self.open_export(&entry, cx);
+                if let Some(src) = entry_video_source(&entry) {
+                    self.open_export(vec![src], cx);
+                }
             }
         }
         // 探针：`CUBBY_GPUI_AUDIO_PROBE=1` 开屏摊开转换音频弹窗（核对格式/码率两行排版）。
@@ -4193,21 +4312,59 @@ impl Root {
             }
             changed = true;
         }
-        while let Ok(report) = self.scan.import_rx.try_recv() {
-            for (path, tags) in &report.copied {
-                if !tags.is_empty() {
-                    self.store.settings.tags.insert(path.clone(), tags.clone());
+        while let Ok(event) = self.scan.import_rx.try_recv() {
+            let report = match event {
+                ImportEvent::PickTarget(source) => {
+                    self.open_import_target_picker(source, cx);
+                    changed = true;
+                    continue;
+                }
+                ImportEvent::Done(report) => report,
+            };
+            for (path, meta) in &report.copied {
+                if !meta.tags.is_empty() {
+                    self.store.settings.tags.insert(path.clone(), meta.tags.clone());
+                }
+                if meta.rating > 0 {
+                    self.store.settings.ratings.insert(path.clone(), meta.rating);
+                }
+                if !meta.note.is_empty() {
+                    self.store.settings.notes.insert(path.clone(), meta.note.clone());
+                }
+                if !meta.source.is_empty() {
+                    self.store.settings.sources.insert(path.clone(), meta.source.clone());
                 }
             }
             let _ = self.store.save();
-            self.status = match report.error {
-                Some(e) => format!("导入失败：{e}"),
-                None => format!("导入完成：新增 {} 个文件，跳过 {} 个", report.copied.len(), report.failed),
+            self.status = match &report.error {
+                Some(e) if report.copied.is_empty() => format!("导入失败：{e}"),
+                _ => format!("导入完成：新增 {} 个文件，跳过 {} 个", report.copied.len(), report.failed),
             };
             self.status_bad = self.status.starts_with("导入失败");
-            // 只补进来的那几张，别整页重来。
-            self.refresh_light(cx);
+            let succeeded = report.error.is_none() || !report.copied.is_empty();
+            let dest = report.target.clone().filter(|p| p.is_dir());
+            if let Some(dest) = dest.filter(|_| succeeded) {
+                if self.nav.tabs[self.nav.active].path() != dest {
+                    self.navigate(dest, cx);
+                } else {
+                    // 目标就是当前目录：只补进来的那几张，别整页重来。
+                    self.refresh_light(cx);
+                }
+            } else {
+                self.refresh_light(cx);
+            }
             changed = true;
+        }
+        // 目标文件夹选择弹窗的子目录扫描结果。
+        if let Some(dlg) = &mut self.import_target {
+            if let Some(result) = dlg.rx.as_ref().and_then(|r| r.try_recv().ok()) {
+                dlg.rx = None;
+                match result {
+                    Ok(items) => dlg.items = items,
+                    Err(e) => dlg.error = Some(e),
+                }
+                changed = true;
+            }
         }
         while let Ok(groups) = self.scan.dupes_rx.try_recv() {
             self.scan.dupes_running = false;
@@ -4292,7 +4449,7 @@ impl Root {
         #[cfg(debug_assertions)]
         if std::env::var_os("CUBBY_GPUI_PROBE_STATE").is_some() && self.store.root.components().any(|p|p.as_os_str()==".workbuddy") {
             let bounds=self.view_state.toolbar_bounds.get();
-            let snapshot=serde_json::json!({"items":self.grid_state.items.iter().filter_map(|&i|self.nav.entries.get(i).map(|e|&e.name)).collect::<Vec<_>>(),"selected":self.nav.selected,"selection":self.selection.paths,"preview":self.viewer.preview,"layout":self.store.settings.layout_mode,"subfolders":self.store.settings.show_subfolders,"folder_cards":self.store.settings.folder_cards,"folder_files":self.store.settings.show_folder_files,"filter_open":self.view_state.filter_open,"filter_color":self.view_state.filter.color,"location":self.nav.tabs[self.nav.active].path(),"appearance":self.menu.appearance.as_ref().map(|(t,_)| match t { AppearTarget::Path(p)=>p.display().to_string(), AppearTarget::Group(n)=>format!("group:{n}"), AppearTarget::Smart(n)=>format!("smart:{n}") }),"volume":self.store.settings.volume,"muted":self.store.settings.muted,"toolbar":bounds.iter().map(|b|[f32::from(b.left()),f32::from(b.top()),f32::from(b.size.width),f32::from(b.size.height)]).collect::<Vec<_>>(),"hover":self.viewer.hover.as_ref().map(|h|h.probe()),"media":self.viewer.media.probe(),"clipboard":self.clipboard,"status":self.status});
+            let snapshot=serde_json::json!({"frames":self.probe.root_frames,"board_x":self.canvas.board.pan_x,"items":self.grid_state.items.iter().filter_map(|&i|self.nav.entries.get(i).map(|e|&e.name)).collect::<Vec<_>>(),"selected":self.nav.selected,"selection":self.selection.paths,"preview":self.viewer.preview,"layout":self.store.settings.layout_mode,"subfolders":self.store.settings.show_subfolders,"folder_cards":self.store.settings.folder_cards,"folder_files":self.store.settings.show_folder_files,"filter_open":self.view_state.filter_open,"filter_color":self.view_state.filter.color,"location":self.nav.tabs[self.nav.active].path(),"appearance":self.menu.appearance.as_ref().map(|(t,_)| match t { AppearTarget::Path(p)=>p.display().to_string(), AppearTarget::Group(n)=>format!("group:{n}"), AppearTarget::Smart(n)=>format!("smart:{n}") }),"volume":self.store.settings.volume,"muted":self.store.settings.muted,"toolbar":bounds.iter().map(|b|[f32::from(b.left()),f32::from(b.top()),f32::from(b.size.width),f32::from(b.size.height)]).collect::<Vec<_>>(),"hover":self.viewer.hover.as_ref().map(|h|h.probe()),"media":self.viewer.media.probe(),"clipboard":self.clipboard,"status":self.status});
             let _=std::fs::write(self.store.root.join("probe-state.json"),snapshot.to_string());
         }
         if changed {
@@ -4363,9 +4520,11 @@ impl Root {
                 }
             }
             Some(Dialog::Tag) => {
-                if let Some(path) = self.nav.selected.clone() {
-                    {
-                        let tags = self.store.settings.tags.entry(path).or_default();
+                let multi = self.detail_target_paths();
+                let targets: Vec<PathBuf> = if multi.len() >= 2 { multi } else { self.nav.selected.clone().into_iter().collect() };
+                if !targets.is_empty() {
+                    for p in targets {
+                        let tags = self.store.settings.tags.entry(p).or_default();
                         if !tags.iter().any(|t| t == &name) {
                             tags.push(name.clone());
                         }
@@ -4969,6 +5128,38 @@ impl Root {
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let m = e.keystroke.modifiers;
+        // 启动欢迎界面打开时：Esc 关闭，其它键不落到后面的文件列表快捷键上。
+        if self.welcome_open {
+            if key == "escape" {
+                self.welcome_open = false;
+                self.welcome_hint = None;
+                w.focus(&self.focus);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        // 选择导入目标文件夹弹窗打开时：Esc 取消，其它键不落到后面的文件列表快捷键上。
+        if self.import_target.is_some() {
+            if key == "escape" {
+                self.import_target = None;
+                w.focus(&self.focus);
+                self.status = "已取消导入目标选择".into();
+                self.status_bad = false;
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.export_state.batch_rename.is_some() {
+            if key=="escape" {self.export_state.batch_rename=None;w.focus(&self.focus);cx.notify();cx.stop_propagation();}
+            return;
+        }
+        if self.viewer.media.editing_dimensions() {
+            if key=="escape" {self.viewer.media.close_dimensions();w.focus(&self.focus);cx.notify();cx.stop_propagation();}
+            else if key=="enter" {self.viewer.media.apply_dimensions(cx);cx.notify();cx.stop_propagation();}
+            return;
+        }
         if self.menu.preview_link && self.menu.link_menu.is_some() && key=="escape" {
             self.close_menus();
             cx.stop_propagation();
@@ -4985,7 +5176,8 @@ impl Root {
             return;
         }
         if self.export_state.convert.is_some() {
-            if key=="escape" && self.export_state.convert_progress.is_none() {self.export_state.convert=None;cx.notify();}
+            if key=="escape" && self.export_state.convert_progress.is_none() {self.export_state.convert=None;self.export_state.resize=None;cx.notify();}
+            if self.export_state.resize.is_some() && key!="escape" {return;}
             cx.stop_propagation();
             return;
         }
@@ -5094,6 +5286,13 @@ impl Root {
             cx.stop_propagation();
             return;
         }
+        // 详情栏输入框聚焦时先让键盘进输入框，避免空格/字母被媒体快捷键截走（不能 stop_propagation）。
+        if self.detail_state.tag_input.read(cx).focus.is_focused(w)
+            || self.detail_state.notes_input.read(cx).focus.is_focused(w)
+            || self.detail_state.source_input.read(cx).focus.is_focused(w)
+        {
+            return;
+        }
         if self.media_key(key, m, cx) {
             cx.stop_propagation();
             return;
@@ -5122,6 +5321,7 @@ impl Root {
             self.menu.menu_at = None;
             self.menu.settings_page = None;
             self.menu.brand_menu = false;
+            self.menu.brand_import = false;
             self.menu.tree_menu = None;
             self.menu.tab_menu = None;
             // Esc 把两个独立小窗都收起来（句柄一起清掉，否则窗口还在、句柄没了，
@@ -5172,6 +5372,8 @@ impl Root {
             if !paths.is_empty() {
                 match shelldnd::copy_to_clipboard(&paths) {
                     Ok(count) => {
+                        self.clipboard_sequence = clipboard_import::sequence();
+                        self.clipboard = Some((paths.clone(),false));
                         self.status = format!("已复制 {count} 个文件，可在别的程序里 Ctrl+V");
                         self.status_bad = false;
                     }
@@ -5385,6 +5587,7 @@ impl Root {
     }
 
     fn request_thumb(&mut self, path: PathBuf) {
+        if self.thumb_control.paused() || self.thumb_control.cancelled() { return; }
         // 并发上限 6：这些解码线程会和界面线程抢核心，用户 2026-11-28 的录屏里
         // 滚动阶段每秒只更新 6~10 帧，而布局只要 0.1ms —— 时间全被抢走了。
         if self.thumb.thumbs.contains_key(&path) || self.thumb.failed.contains(&path) || self.thumb.pending.contains(&path) || self.thumb.pending.len() >= 6 {
@@ -6543,7 +6746,8 @@ impl Root {
                                     .flex_shrink_0()
                                     .text_size(px(11.))
                                     .text_color(rgb(pal.weak))
-                                    .child(tr("搬完前不响应操作")),
+                                    .child(self.button("transfer-pause",if self.job.job_paused {"继续"}else{"暂停"}).on_click(cx.listener(|s,_,_,cx|s.toggle_transfer_pause(cx))))
+                                    .child(self.button("transfer-stop","取消").on_click(cx.listener(|_,_,_,cx|{file_ops::stop();cx.notify();}))),
                             ),
                     ),
             )
@@ -6722,35 +6926,65 @@ impl Root {
     }
 }
 
-/// 导出视频：右键菜单 → 选项弹窗 → 后台 ffmpeg → 状态栏 / 浮层报进度。
+/// 卡片里能拿去「导出视频」的来源：序列卡片取整序列帧，视频卡片取文件本身；其它卡片不可导出。
+fn entry_video_source(entry: &Entry) -> Option<export::VideoSource> {
+    if entry.dir {
+        return None;
+    }
+    if let Some(sequence) = &entry.sequence {
+        return Some(export::VideoSource::Sequence {
+            frames: sequence.files.clone(),
+            source: entry.path.clone(),
+        });
+    }
+    if entry.kind == serpent_core::MediaKind::Video {
+        return Some(export::VideoSource::Video(entry.path.clone()));
+    }
+    None
+}
+
+/// 导出视频：右键菜单 → 选项弹窗 → 后台 ffmpeg 串行队列 → 状态栏 / 浮层报进度。
 ///
 /// egui 版对应 `encode.rs`；ffmpeg 的参数约定在 `export.rs` 里照抄过来了，
 /// 这里只管 GPUI 的界面和任务状态。
 impl Root {
-    /// 序列卡片和视频卡片都有这一项；其它格式没有。
-    fn open_export(&mut self, entry: &Entry, cx: &mut Context<Self>) {
-        self.export_state.export_draft = Some(if let Some(sequence) = &entry.sequence {
-            export::Draft::sequence(sequence.files.clone(), entry.path.clone())
-        } else {
-            export::Draft::video(entry.path.clone())
-        });
+    /// 序列卡片和视频卡片都有这一项；其它格式没有。多选时整批按顺序依次导出。
+    fn open_export(&mut self, sources: Vec<export::VideoSource>, cx: &mut Context<Self>) {
+        if self.export_state.export_task.is_some() {
+            self.close_menus();
+            self.job.progress_open=true;
+            cx.notify();
+            return;
+        }
+        if sources.is_empty() {
+            return;
+        }
+        self.export_state.export_draft = Some(export::VideoBatch::new(sources));
         self.menu.menu_at = None;
         cx.notify();
     }
     fn start_export(&mut self, cx: &mut Context<Self>) {
         let Some(draft) = self.export_state.export_draft.take() else { return };
-        if draft.frames.is_empty() {
+        if draft.sources.is_empty()
+            || draft.sources.iter().any(|s| matches!(s, export::VideoSource::Sequence { frames, .. } if frames.is_empty()))
+        {
             self.status = "这个序列没有可导出的帧".into();
             self.status_bad = true;
             cx.notify();
             return;
         }
-        let output = draft.output();
-        let name = output.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let rx = export::spawn(&draft, cancel.clone());
-        self.export_state.export_task = Some(ExportTask { cancel, rx, name: name.clone(), ratio: 0.0, text: "准备中".into() });
-        self.status = format!("正在导出 {name}");
+        let total = draft.sources.len();
+        let name = if total == 1 {
+            draft.output_for(&draft.sources[0])
+                .file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        } else {
+            format!("共 {total} 个视频")
+        };
+        let drafts = draft.drafts();
+        let cancel = std::sync::Arc::new(control::Control::default());
+        let rx = export::spawn_batch(drafts, cancel.clone());
+        self.export_state.export_task = Some(VideoExportTask { cancel, rx, name: name.clone(), ratio: 0.0, text: "准备中".into() });
+        self.status = if total == 1 { format!("正在导出 {name}") } else { format!("正在依次导出 {name} …") };
         self.status_bad = false;
         cx.notify();
     }
@@ -6761,39 +6995,33 @@ impl Root {
         let mut finished = None;
         while let Ok(event) = task.rx.try_recv() {
             match event {
-                export::Event::Progress(ratio, text) => {
+                export::BatchEvent::Progress(ratio, text) => {
                     task.ratio = ratio;
                     task.text = text;
                     changed = true;
                 }
-                export::Event::Finished(result) => finished = Some(result),
+                export::BatchEvent::Finished(report) => finished = Some(report),
             }
         }
         if let Some(task) = &self.export_state.export_task {
             // 已经按过「取消」就别在下一拍又改回「正在导出」。
-            let cancelling = task.cancel.load(std::sync::atomic::Ordering::Relaxed);
-            self.status = if cancelling {
+            let cancelling = task.cancel.cancelled();
+            self.status = if task.cancel.paused() && !cancelling {format!("已暂停 · {}",task.name)} else if cancelling {
                 format!("正在取消导出 {} …", task.name)
             } else {
                 format!("正在导出 {} · {}", task.name, task.text)
             };
             self.status_bad = false;
         }
-        if let Some(result) = finished {
+        if let Some(report) = finished {
             let name = self.export_state.export_task.as_ref().map(|t| t.name.clone()).unwrap_or_default();
             self.export_state.export_task = None;
-            self.log_task("导出视频", &name, result.is_ok());
-            match result {
-                Ok(path) => {
-                    self.status = format!("已导出 {}", path.display());
-                    self.status_bad = false;
-                                // 新文件落在当前目录的话，列表里应该马上看得到。
-                    self.reload(cx);
-                }
-                Err(error) => {
-                    self.status = error.clone();
-                    self.status_bad = true;
-                }
+            self.log_task("导出视频", &name, report.ok());
+            self.status = report.status_text();
+            self.status_bad = !report.failed.is_empty();
+            // 整批跑完统一刷新一次；中途不跟着每条输出反复刷网格，避免一直闪。
+            if !report.exported.is_empty() {
+                self.reload(cx);
             }
             changed = true;
         }
@@ -6852,11 +7080,10 @@ impl Root {
         let codec = draft.codec;
         let scale = draft.scale;
         let ratio = draft.ratio;
-        let is_sequence = draft.is_sequence;
+        let is_sequence = draft.all_sequences();
         let fps = draft.fps;
         let summary = draft.summary();
-        let output = draft.output();
-        let output_name = output.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let output_name = draft.output_preview();
         let title = if is_sequence { "图片序列导出视频" } else { "视频导出 / 转码" };
         let containers = [export::Container::Mp4, export::Container::Mov]
             .iter().enumerate().map(|(i, c)| (c.label().to_string(), *c == container, i as u8)).collect();
@@ -6968,19 +7195,14 @@ impl Root {
                     ),
             )
     }
-    /// 取消正在跑的导出转码。
-    ///
-    /// 进度按用户 2026-11-20／11-27 的要求只出现在标题栏胶囊里，
-    /// 所以「取消」也挂在胶囊点开的那张任务列表上，不另开底部浮层。
-    fn cancel_export(&mut self) {
-        if let Some(task) = &self.export_state.export_task {
-            task.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.status = "正在取消导出…".into();
-            self.status_bad = false;
-        }
-    }
     /// 转换音频：右键菜单 → 选项弹窗 → 后台 ffmpeg → 状态栏 / 胶囊报进度。
     fn open_audio(&mut self, sources: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.export_state.audio_task.is_some() {
+            self.close_menus();
+            self.job.progress_open=true;
+            cx.notify();
+            return;
+        }
         if sources.is_empty() {
             return;
         }
@@ -6999,7 +7221,7 @@ impl Root {
         } else {
             format!("{} 个音频", draft.sources.len())
         };
-        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancel = std::sync::Arc::new(control::Control::default());
         let rx = export::spawn_audio(&draft, cancel.clone());
         self.export_state.audio_task = Some(ExportTask { cancel, rx, name: name.clone(), ratio: 0.0, text: "准备中".into() });
         self.status = format!("正在转换音频 {name}");
@@ -7022,8 +7244,8 @@ impl Root {
             }
         }
         if let Some(task) = &self.export_state.audio_task {
-            let cancelling = task.cancel.load(std::sync::atomic::Ordering::Relaxed);
-            self.status = if cancelling {
+            let cancelling = task.cancel.cancelled();
+            self.status = if task.cancel.paused() && !cancelling {format!("已暂停 · {}",task.name)} else if cancelling {
                 format!("正在取消转换 {} …", task.name)
             } else {
                 format!("正在转换音频 {} · {}", task.name, task.text)
@@ -7051,13 +7273,6 @@ impl Root {
             cx.notify();
         }
         changed
-    }
-    fn cancel_audio(&mut self) {
-        if let Some(task) = &self.export_state.audio_task {
-            task.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            self.status = "正在取消转换音频…".into();
-            self.status_bad = false;
-        }
     }
     /// 转换音频的选项弹窗：格式 + 码率（无损档隐藏码率行）。
     fn audio_panel(&mut self, cx: &mut Context<Self>) -> Div {
@@ -7159,16 +7374,17 @@ struct BoardPlayerUi {
 
 /// 悬浮画布的文件操作（保存 / 导出）：走应用内输入条而不是原生对话框。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BoardPrompt { Save, Export, Label }
+enum BoardPrompt { Save, Export, Selection, Branch, Label }
 
 impl BoardPrompt {
     fn label(self) -> &'static str {
-        match self { Self::Save => "保存画布到", Self::Export => "导出 PNG 到", Self::Label => "编辑文字" }
+        match self { Self::Save => "保存画布到", Self::Export => "导出 PNG 到", Self::Selection | Self::Branch => "导出所选 PNG 到", Self::Label => "编辑文字" }
     }
     fn hint(self) -> &'static str {
         match self {
             Self::Save => "后缀 .cubby-canvas，回车保存（Ctrl+S 无路径时也会弹这里）",
             Self::Label => "回车确认 · 双击可再次编辑",
+            Self::Selection | Self::Branch => "单张图片按原尺寸导出，多项合并为一张透明 PNG",
             Self::Export => "2 倍超采样、长边最多 8192；回车导出",
         }
     }
@@ -7470,8 +7686,12 @@ impl Render for PopoutWindow {
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 各布局路径用 `|=` 汇总本帧的动画状态；每帧开头先清零，动画收敛后才会真正停帧。
+        self.grid_state.cell_animating = false;
         // 拖动期间给这一帧计时（探针）：卡死到底是「一条消息被处理几百遍」还是
         // 「每帧重建整个网格」，靠数据分辨，别猜。
+        #[cfg(debug_assertions)]
+        { self.probe.root_frames+=1; }
         let perf_at = self.probe.drag_perf.is_some().then(std::time::Instant::now);
         // 真实使用的帧耗时（滚动时才有意义，3 秒汇总一次写日志）。
         let frame_at = std::time::Instant::now();
@@ -7505,8 +7725,9 @@ impl Render for Root {
         // 测试到它们就截止，根节点那个 hitbox 不算 hovered —— 拖动途中指针恰恰一直压在
         // 其中之一上，于是 `drag_tab` / 滚动条坐标一次都收不到（用户 2026-12-11：
         // 「标签拖动时候还是卡」）。窗口级监听不看命中测试，每条移动都能收到。
-        {
-            let weak = cx.weak_entity();
+        let root_weak = cx.weak_entity();
+        let pointer_events = gpui::canvas(|_,_,_| (),move |_,_,window,_| {
+            let weak = root_weak.clone();
             window.on_mouse_event::<MouseMoveEvent>(move |event, phase, _, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
@@ -7524,6 +7745,8 @@ impl Render for Root {
                             s.end_grid_drag(cx);
                         }
                     }
+                    // PDF 预览右侧滑轨：同样走窗口级移动，指针离开 6px 滑块也不丢。
+                    s.pdf_bar_drag_move(f32::from(event.position.y), win::left_button_down(), cx);
                     // 框选同理：这里收移动 / 兜底收尾，不看命中测试（见 `marquee_pointer`）。
                     if s.drag.marquee.is_some() {
                         // `pressed_button` 来自 WM_MOUSEMOVE 的 wParam，窗口过程被子类化过，
@@ -7533,11 +7756,9 @@ impl Render for Root {
                     }
                 });
             });
-        }
         // 框选的抬手同样走窗口级：指针压着滚动条 / 停在详情栏 / 拖出窗口松手，
         // `grid-scroll` 的元素级 `on_mouse_up` 一个都收不到，框就留在屏幕上。
-        {
-            let weak = cx.weak_entity();
+            let weak = root_weak;
             window.on_mouse_event::<MouseUpEvent>(move |event, phase, _, cx| {
                 if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                     return;
@@ -7547,9 +7768,10 @@ impl Render for Root {
                     if s.drag.marquee.is_some() {
                         s.marquee_finish(cx);
                     }
+                    s.pdf_bar_drag_end(cx);
                 });
             });
-        }
+        }).absolute().size_full();
         if std::env::var_os("CUBBY_GPUI_CONFIG")
             .map(|path| path.to_string_lossy().to_lowercase().contains(".workbuddy"))
             .unwrap_or(false)
@@ -7721,7 +7943,7 @@ impl Render for Root {
         {
             self.open_board_window(cx);
         }
-        self.grid_state.visible = self.nav.entries.iter().enumerate().filter_map(|(i, e)| backend::matches(e, &query).then_some(i)).collect();
+        self.grid_state.visible = self.nav.entries.iter().enumerate().filter_map(|(i, e)| ((self.store.settings.layout_mode != 5 || !e.dir) && backend::matches(e, &query)).then_some(i)).collect();
         if self.view_state.filter.color.is_some() || self.view_state.filter.min_edge > 0 {
             // 不先攒一份全量路径：拖动时那就是每帧几十万字节的分配。
             // 先按 `thumb_path()`（借用）跳过已经缓存/排队/失败的，再克隆。
@@ -7943,11 +8165,12 @@ impl Render for Root {
             .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
                 s.finish_external_drop(DropTarget::None, paths.paths().to_vec(), cx);
             }));
+        root=root.child(pointer_events);
         // 全屏播放：标题带 / 左栏 / 标签栏 / 详情栏全部让位，只留中间那张预览卡片。
         if fullscreen {
             root = root.child(self.center(cx, self.grid_state.client_width));
         } else {
-            root = root.child(title.unwrap()).child(self.body(cx, columns));
+            root = root.child(title.unwrap()).child(self.body(window, cx, columns));
         }
         if self.scan.dupes.is_some() {
             root = root.child(self.dupes_panel(cx));
@@ -8063,6 +8286,9 @@ impl Render for Root {
         }
         if self.menu.brand_menu {
             root = root.child(self.brand_menu_panel(cx));
+            if self.menu.brand_import {
+                root = root.child(self.brand_import_card(window.viewport_size(), cx));
+            }
         }
         let self_hwnd = win::hwnd(window).unwrap_or(0);
         if self.menu.menu_owner == self_hwnd {
@@ -8150,7 +8376,7 @@ impl Render for Root {
                     _ => None,
                 }
             };
-            if let Some(position) = at {
+            if let Some(position) = at.filter(|_| self.wall_delta().is_none()) {
                 let (icon_name, source, target_label, lift) = self.drag_hint_text(item);
                 let list_sorting = matches!(item, DragItem::Files(paths) if paths.len() == 1)
                     && self.nav.page == Page::Files
@@ -8216,6 +8442,14 @@ impl Render for Root {
             bench.samples += 1;
             bench.frames_left -= 1;
         }
+        // 导入目标位置选择弹窗放在最上层（盖住菜单、查看器等所有内容）。
+        if self.import_target.is_some() {
+            root = root.child(self.import_target_panel(cx));
+        }
+        // 启动欢迎界面盖在所有内容之上。
+        if self.welcome_open {
+            root = root.child(self.welcome_panel(cx));
+        }
         root
     }
 }
@@ -8255,6 +8489,7 @@ impl Root {
         self.menu.tree_menu = None;
         self.menu.tab_menu = None;
         self.menu.brand_menu = false;
+        self.menu.brand_import = false;
         self.menu.fav_menu = None;
         self.menu.group_menu = None;
         self.menu.group_nest = None;
@@ -8653,6 +8888,7 @@ impl Root {
             .hover(move |s| s.bg(rgb(pal.hover)))
             .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
                 s.menu.brand_menu = !s.menu.brand_menu;
+                if !s.menu.brand_menu { s.menu.brand_import = false; }
                 s.menu.menu_at = None;
                 s.menu.tree_menu = None;
                 s.menu.tab_menu = None;
@@ -8836,11 +9072,7 @@ impl Root {
                 "win-min" => control.on_click(cx.listener(|_, _, w, _| w.minimize_window())),
                 // GPUI 的非客户区抬手路径负责切换，不能再注册一次 on_click。
                 "win-max" => control.window_control_area(WindowControlArea::Max),
-                _ => control.on_click(cx.listener(|s, _, w, cx| {
-                    // 关主窗口前先把两个弹出小窗收掉，否则它们会留在后台把进程撑住。
-                    s.close_side_popouts(cx);
-                    w.remove_window();
-                })),
+                _ => control.on_click(cx.listener(|s, _, w, cx| s.request_close_main(w, cx))),
             };
             controls = controls.child(control);
         }
@@ -8871,7 +9103,7 @@ impl Root {
             })
     }
 
-    fn body(&mut self, cx: &mut Context<Self>, columns: layout::Columns) -> Div {
+    fn body(&mut self, window: &Window, cx: &mut Context<Self>, columns: layout::Columns) -> Div {
         let mut body = div().relative().flex().flex_1().min_h_0().w_full();
         // **折叠动画不改主体几何**：中间区 / 详情栏按目标状态一次排好、全程不动，
         // 左右两栏改画成覆盖层，只按进度裁剪宽度。这样「收回去」的是浮层，
@@ -8959,7 +9191,7 @@ impl Root {
                     .top_0().bottom_0()
                     .w(px(detail_full)).overflow_hidden()
                     .bg(rgb(self.pal().card))
-                    .child(self.detail(cx, detail_full)),
+                    .child(self.detail(window, cx, detail_full)),
             );
         }
         for (right, visible, x) in [
@@ -12077,6 +12309,13 @@ impl Root {
         } else {
             None
         };
+        let job = job.or_else(|| self.downloads.values().next().map(|task| {
+            let text = if self.downloads.len() > 1 { format!("↓{}", self.downloads.len()) }
+                else if task.ratio().is_some() { task.label() } else { "↓".to_string() };
+            (task.ratio().unwrap_or(0.), text)
+        }));
+        let job=job.or_else(||self.export_state.convert_progress.map(|(n,t)|(n as f32/t.max(1) as f32,format!("{n}/{t}"))))
+            .or_else(||self.export_state.cry.running.then(||(self.export_state.cry.progress, "Cry".to_string())));
         let running = job.is_some();
         let (ratio, text) = match job {
             Some((ratio, text)) => (ratio, text),
@@ -12119,22 +12358,37 @@ impl Root {
             })
     }
 
-    /// 标题栏进度胶囊点开的那张列表：正在跑的任务（带进度条）+ 最近完成。
+    /// 同一任务在进度列表和工具窗口共用控制状态。
+    fn task_buttons(&self, key:&str, control:&Arc<control::Control>,cx:&mut Context<Self>) -> Div {
+        let resume=control.paused();
+        let a=control.clone();
+        let b=control.clone();
+        let row=div().flex().items_center().gap(px(4.)).flex_shrink_0().text_size(px(11.));
+        if control.cancelled(){return row.child("正在停止…");}
+        row.child(self.button(SharedString::from(format!("pause-{key}")),tr(if resume {"继续"}else{"暂停"}))
+            .on_click(cx.listener(move|_,_,_,cx|{a.toggle();cx.notify();})))
+           .child(self.button(SharedString::from(format!("cancel-{key}")),tr("取消")).text_color(rgb(self.pal().danger))
+            .on_click(cx.listener(move|s,_,_,cx|{
+                b.cancel();
+                if Arc::ptr_eq(&b,&s.thumb_control){s.thumb.pending.clear();}
+                cx.notify();
+            })))
+    }
+
     fn progress_panel(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let pal = self.pal();
         let mut rows: Vec<Div> = Vec::new();
-        // 正在跑的：导出视频 / 批量水印 / 文件任务（只有文字进度）。
         if let Some(task) = &self.export_state.export_task {
-            rows.push(self.progress_row(cx, "导出视频", &task.name, Some(task.ratio.clamp(0.0, 1.0)), &format!("{:.0}%", task.ratio * 100.0), Some(Root::cancel_export), None));
+            rows.push(self.progress_row(cx, "导出视频", &format!("{} · {}", task.name, task.text), Some(task.ratio.clamp(0.0, 1.0)), &format!("{:.0}%", task.ratio * 100.0), Some(("video",&task.cancel)), None));
         }
         if let Some(task) = &self.export_state.audio_task {
-            rows.push(self.progress_row(cx, "转换音频", &task.name, Some(task.ratio.clamp(0.0, 1.0)), &format!("{:.0}%", task.ratio * 100.0), Some(Root::cancel_audio), None));
+            rows.push(self.progress_row(cx, "转换音频", &task.name, Some(task.ratio.clamp(0.0, 1.0)), &format!("{:.0}%", task.ratio * 100.0), Some(("audio",&task.cancel)), None));
         }
         if let Some(wm) = &self.export_state.watermark {
             if wm.running {
                 let total = wm.files.len().max(1);
                 let detail = if wm.current.is_empty() { format!("{} 项", wm.files.len()) } else { wm.current.clone() };
-                rows.push(self.progress_row(cx, "批量水印", &detail, Some((wm.done as f32 + wm.fraction) / total as f32), &format!("{}/{}", wm.done, wm.files.len()), None, None));
+                rows.push(self.progress_row(cx, "批量水印", &detail, Some((wm.done as f32 + wm.fraction) / total as f32), &format!("{}/{}", wm.done, wm.files.len()), Some(("wm",&wm.cancel)), None));
             }
         }
         if self.export_state.cry.running {
@@ -12145,7 +12399,7 @@ impl Root {
                 &detail,
                 Some(self.export_state.cry.progress.clamp(0.0, 1.0)),
                 &format!("{:.0}%", self.export_state.cry.progress * 100.0),
-                None,
+                self.export_state.cry.cancel.as_ref().map(|c| ("cry",c)),
                 None,
             ));
         }
@@ -12180,8 +12434,14 @@ impl Root {
                 None => rows.push(self.progress_row(cx, "文件任务", &self.status, None, "进行中", None, Some(self.job.job_paused))),
             }
         }
-        if !self.thumb.pending.is_empty() {
-            rows.push(self.progress_row(cx, "缩略图队列", "等待生成缩略图", None, &format!("{} 张", self.thumb.pending.len()), None, None));
+        if let Some((done,total))=self.export_state.convert_progress {
+            rows.push(self.progress_row(cx,"图片处理","",Some(done as f32/total.max(1) as f32),&format!("{done}/{total}"),Some(("convert",&self.convert_control)),None));
+        }
+        for (id,task) in &self.downloads {
+            rows.push(self.progress_row(cx, "下载", &task.name, task.ratio(), &task.label(), Some((&format!("download-{id}"),&task.control)), None));
+        }
+        if !self.thumb_control.cancelled() && (!self.thumb.pending.is_empty() || self.thumb_control.paused()) {
+            rows.push(self.progress_row(cx, "缩略图队列", "等待生成缩略图", None, &format!("{} 张", self.thumb.pending.len()), Some(("thumb",&self.thumb_control)), None));
         }
         // 出不了图的那几张不再塞进进度浮层：用户明确要求失败项不要在这里显示。
         let mut card = div()
@@ -12189,7 +12449,7 @@ impl Root {
             .absolute()
             .right(px(10.))
             .top(px(46.))
-            .w(px(302.))
+            .w(px(384.)).max_w(relative(0.96))
             .p(px(10.))
             .flex()
             .flex_col()
@@ -12227,13 +12487,13 @@ impl Root {
         if rows.is_empty() {
             card = card.child(div().py(px(6.)).text_size(px(11.5)).text_color(rgb(pal.weak)).child(tr("现在没有正在进行的任务")));
         } else {
-            for row in rows { card = card.child(row); }
+            card=card.child(div().id("task-list").max_h(px(330.)).overflow_y_scroll().children(rows));
         }
         card
     }
 
     /// 进度列表里的一行：标题 + 副标题 + 细进度条 + 右侧数字。
-    fn progress_row(&self, cx: &mut Context<Self>, title: &str, detail: &str, ratio: Option<f32>, right: &str, cancel: Option<fn(&mut Root)>, pause: Option<bool>) -> Div {
+    fn progress_row(&self, cx: &mut Context<Self>, title: &str, detail: &str, ratio: Option<f32>, right: &str, control: Option<(&str,&Arc<control::Control>)>, pause: Option<bool>) -> Div {
         let pal = self.pal();
         let mut row = div()
             .flex()
@@ -12248,29 +12508,7 @@ impl Root {
                     .child(div().text_size(px(11.5)).child(tr(title).to_owned()))
                     .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(10.5)).text_color(rgb(pal.weak)).child(detail.to_string()))
                     .child(div().flex_shrink_0().text_size(px(10.5)).text_color(rgb(pal.text)).child(right.to_string()))
-                    // 导出转码可能跑几十分钟，取消入口就放在这一行（进度本身
-                    // 只在胶囊里，见 `progress_pill`）。
-                    .when_some(cancel, |header, cancel| {
-                        header.child(
-                            div()
-                                .id(SharedString::from(format!("progress-cancel-{title}")))
-                                .flex_shrink_0()
-                                .px(px(6.))
-                                .h(px(18.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(rgb(pal.hover)))
-                                .text_size(px(10.5))
-                                .text_color(rgb(pal.danger))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    cancel(s);
-                                    cx.notify();
-                                }))
-                                .child(tr("取消")),
-                        )
-                    })
+                    .when_some(control,|header,(key,c)| header.child(self.task_buttons(key,c,cx)))
                     // 文件搬运可以暂停：暂停后正在搬的卡片立刻解锁，能看能拖。
                     .when_some(pause, |header, paused| {
                         header.child(
@@ -12290,12 +12528,12 @@ impl Root {
                                     s.toggle_transfer_pause(cx);
                                 }))
                                 .child(tr(if paused { "继续" } else { "暂停" })),
-                        )
+                        ).child(self.button("file-stop","取消").text_color(rgb(pal.danger)).on_click(cx.listener(|_,_,_,cx|{file_ops::stop();cx.notify();})))
                     }),
             );
         let (fill, indeterminate) = match ratio {
-            Some(ratio) => (280.0 * ratio.clamp(0.0, 1.0), false),
-            None => (72.0, true),
+            Some(ratio) => (ratio.clamp(0.0, 1.0), false),
+            None => (0.25, true),
         };
         row = row.child(
             div()
@@ -12303,7 +12541,7 @@ impl Root {
                 .w_full()
                 .rounded(px(2.))
                 .bg(rgb(pal.widget))
-                .child(div().h(px(4.)).w(px(fill.max(2.0))).rounded(px(2.))
+                .child(div().h(px(4.)).w(relative(fill)).rounded(px(2.))
                     .bg(if indeterminate { rgba((pal.accent << 8) | 0x66) } else { rgb(pal.accent) })),
         );
         row
@@ -12610,6 +12848,48 @@ impl Root {
         cell
     }
 
+    fn arm_wall_drag(&mut self, clicked: &std::path::Path) {
+        if self.store.settings.layout_mode != 5 || self.drag.drag_item.is_none() { return; }
+        let view = self.grid_state.wall;
+        let group = self.selection.paths.contains(clicked);
+        let mut starts = std::collections::HashMap::new();
+        for &i in &self.grid_state.visible {
+            let entry = &self.nav.entries[i];
+            if entry.dir || self.file_locked(&entry.path) { continue; }
+            if entry.path != clicked && !(group && self.selection.paths.contains(&entry.path)) { continue; }
+            let Some(cell) = self.grid_state.cells.get(i) else { continue };
+            let cell = self.grid_state.cell_view.get(&i).unwrap_or(cell);
+            starts.insert(entry.path.clone(), view.world(cell.x, cell.y));
+        }
+        if !starts.is_empty() {
+            self.grid_state.wall_drag = Some(WallDrag { page:self.page_key(), starts });
+        }
+    }
+
+    fn wall_delta(&self) -> Option<(f32,f32)> {
+        let drag = self.grid_state.wall_drag.as_ref()?;
+        let pos = self.drag.drag_position?;
+        if self.store.settings.layout_mode != 5 || self.drag.dragging.is_none()
+            || !self.grid_state.grid_view.get().contains(&pos)
+            || self.canvas.layout_page != drag.page
+            || !matches!(self.drag.drag_target, DropTarget::None | DropTarget::Current(_) | DropTarget::Smart(_))
+        { return None; }
+        Some(self.grid_state.wall.delta(self.drag.drag_origin?, pos))
+    }
+
+    fn commit_wall_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((dx,dy)) = self.wall_delta() else {return false};
+        let Some(drag) = self.grid_state.wall_drag.take() else {return false};
+        let positions = self.store.settings.wall_positions.entry(drag.page).or_default();
+        let z = positions.values().map(|p|p.2).max().unwrap_or(0).saturating_add(1);
+        for (path,(x,y)) in drag.starts {
+            positions.insert(path, (x+dx,y+dy,z));
+        }
+        self.grid_state.wall_snap = true;
+        self.persist(cx);
+        true
+    }
+
     fn asset_wall(&mut self,cx:&mut Context<Self>) -> Div {
         let pal=self.pal();
         let v=self.grid_state.wall;
@@ -12628,24 +12908,32 @@ impl Root {
         self.thumb.frame=self.thumb.frame.wrapping_add(1);
         self.grid_state.cells=vec![layout::Cell::default();self.nav.entries.len()];
         self.grid_state.grid_hits.clear();
-        let mut slot=0;
+        let page = self.page_key();
+        let delta = self.wall_delta();
         for n in 0..self.grid_state.visible.len() {
             let i = self.grid_state.visible[n];
-            if !self.store.settings.show_subfolders && self.nav.entries[i].dir && self.nav.page==Page::Files {continue}
-            let col=slot%cols;
-            slot+=1;
+            let col=n%cols;
             let h=size/self.aspect_of(i).clamp(0.25,4.);
-            let cell=layout::Cell{x:v.x+col as f32*(size+v.gap)*v.zoom,y:v.y+bottoms[col]*v.zoom,
-                w:size*v.zoom,h:h*v.zoom};
+            let path = &self.nav.entries[i].path;
+            let saved = self.store.settings.wall_positions.get(&page).and_then(|m|m.get(path)).copied();
+            let live = delta.and_then(|(dx,dy)| {
+                let &(x,y) = self.grid_state.wall_drag.as_ref()?.starts.get(path)?;
+                Some((x+dx,y+dy,u64::MAX))
+            });
+            let (x,y,z) = live.or(saved).unwrap_or((col as f32*(size+v.gap),bottoms[col],0));
+            let cell=layout::Cell{x:v.x+x*v.zoom,y:v.y+y*v.zoom,w:size*v.zoom,h:h*v.zoom};
             bottoms[col]+=h+v.gap;
             self.grid_state.cells[i]=cell;
             if cell.x+cell.w<0. || cell.y+cell.h<0. || cell.x>width || cell.y>height {
                 self.grid_state.cell_view.remove(&i);
                 continue;
             }
-            let cell = self.animate_grid_cell(i,cell,k,snap,&mut moving);
+            let cell = self.animate_grid_cell(i,cell,k,snap || live.is_some(),&mut moving);
+            visible.push((z,i,cell));
+        }
+        visible.sort_by_key(|row|row.0);
+        for &(_,i,cell) in &visible {
             self.grid_state.grid_hits.push((self.nav.entries[i].path.clone(),cell.x,cell.y,cell.w,cell.h));
-            visible.push((i,cell));
         }
         let view=self.grid_state.grid_view.clone();
         self.grid_state.cell_animating |= moving;
@@ -12659,6 +12947,7 @@ impl Root {
                 cx.notify();
             }))
             .on_scroll_wheel(cx.listener(|s,e:&ScrollWheelEvent,_,cx|{
+                if s.grid_state.wall_drag.is_some() { cx.stop_propagation(); return; }
                 let dy=match e.delta {ScrollDelta::Pixels(p)=>f32::from(p.y), ScrollDelta::Lines(p)=>p.y*42.};
                 let origin=s.grid_state.grid_view.get().origin;
                 s.grid_state.wall_snap = true;
@@ -12680,7 +12969,7 @@ impl Root {
             }))
             .on_mouse_up(MouseButton::Middle, cx.listener(|s,_,_,_|s.grid_state.wall.drag=None))
             .on_mouse_up_out(MouseButton::Middle, cx.listener(|s,_,_,_|s.grid_state.wall.drag=None));
-        for (i,cell) in visible {wall=wall.child(self.card(i,cell,cx));}
+        for (_,i,cell) in visible {wall=wall.child(self.card(i,cell,cx));}
         let reset=div().id("wall-home").absolute().bottom(px(12.)).right(px(12.)).occlude()
             .flex().items_center().gap(px(6.)).px(px(10.)).py(px(5.)).rounded(px(12.))
             .bg(rgb(pal.card)).border_1().border_color(rgb(pal.line)).cursor_pointer()
@@ -12689,6 +12978,20 @@ impl Root {
             .child(icon("refresh",14.,pal.weak))
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
             .on_click(cx.listener(|s,_,_,cx|{s.grid_state.wall=WallView::default();cx.notify();}));
+        if self.store.settings.wall_positions.get(&page).is_some_and(|m|!m.is_empty()) {
+            let tidy = div().id("wall-tidy").absolute().bottom(px(46.)).right(px(12.)).occlude()
+                .flex().items_center().gap(px(6.)).px(px(10.)).py(px(5.)).rounded(px(12.))
+                .bg(rgb(pal.card)).border_1().border_color(rgb(pal.line)).cursor_pointer()
+                .text_size(px(11.)).text_color(rgb(pal.weak))
+                .child(icon("layout-grid",14.,pal.weak)).child(tr("重新排列"))
+                .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
+                .on_click(cx.listener(move |s,_,_,cx|{
+                    s.store.settings.wall_positions.remove(&page);
+                    s.grid_state.wall = WallView::default();
+                    s.persist(cx);
+                }));
+            wall=wall.child(tidy);
+        }
         self.with_grid_marquee(div().relative().flex_1().min_h_0().overflow_hidden()
             .on_children_prepainted(move |bounds,_,_|if let Some(b)=bounds.first(){view.set(*b)})
             .child(wall.child(reset)))
@@ -13525,7 +13828,7 @@ impl Root {
         }
         let (x, y) = self.grid_local(position);
         self.grid_state.grid_hits
-            .iter()
+            .iter().rev()
             .find(|(_, cx, cy, cw, ch)| x >= *cx && x < *cx + *cw && y >= *cy && y < *cy + *ch)
             .map(|(path, cx, cy, cw, ch)| (path.clone(), *cx, *cy, *cw, *ch))
     }
@@ -13769,7 +14072,7 @@ impl Root {
             .overflow_hidden()
             .cursor_pointer()
             // 列表模式里真在排序时源行完全让开（由抬起行代表它）；其它拖动只变淡。
-            .when(dragged_row, |d| d.opacity(if sorting_one { 0.0 } else { 0.32 }))
+            .when(dragged_row && self.wall_delta().is_none(), |d| d.opacity(if sorting_one { 0.0 } else { 0.32 }))
             .when(transferring, |d| d.opacity(0.62))
             .when(list, |d| d.flex_row().items_center())
             .when(!list, |d| d.flex_col())
@@ -13914,7 +14217,15 @@ impl Root {
                 }
             }));
         }
-        if !list && !entry.dir && !text_like && !hovering && self.thumb.thumbs.contains_key(entry.thumb_path()) {
+        if entry.sequence.is_some() {
+            let compact = list || thumb_w < 118.;
+            let inset = if compact {2.} else {6.};
+            well = well.child(div().absolute().right(px(inset)).top(px(inset)).flex().items_center()
+                .gap(px(3.)).px(px(if compact {3.}else{5.})).py(px(2.)).rounded(px(5.))
+                .bg(rgba(0x101216d9)).text_size(px(10.)).text_color(rgb(0xffffff))
+                .child(icon("film",12.,0xffffff)).when(!compact,|d|d.child(tr("序列"))));
+        }
+        if !list && !entry.dir && !text_like && !hovering && (entry.sequence.is_none() || thumb_w>=90.) && self.thumb.thumbs.contains_key(entry.thumb_path()) {
             // 格式角标加一层黑色圆角底：直接压在缩略图上时，浅色画面会让纯文字看不清
             //（用户 2026-11-29：「格式的标注底部添加一个黑色的圆角矩形底」）。
             well = well.child(
@@ -14111,6 +14422,7 @@ impl Root {
             if s.split_state.split_on && s.nav.page!=Page::Trash && event.click_count==1
                 && !event.modifiers.control && !event.modifiers.shift && s.viewer.media.accepts_map_drag(&path) {
                 s.begin_item_drag(DragItem::Files(vec![path.clone()]),event.position,win::hwnd(w).unwrap_or(0));
+                s.arm_wall_drag(&path);
                 cx.stop_propagation();
                 cx.notify();
                 return
@@ -14128,6 +14440,7 @@ impl Root {
                 ));
                 if !paths.is_empty() {
                     s.begin_item_drag(DragItem::Files(paths), event.position, win::hwnd(w).unwrap_or(0));
+                    s.arm_wall_drag(&path);
                 }
             }
             if event.click_count == 2 {
@@ -14175,7 +14488,7 @@ impl Root {
         .into_any_element()
     }
 
-    fn detail(&mut self, cx: &mut Context<Self>, width: f32) -> Div {
+    fn detail(&mut self, window: &Window, cx: &mut Context<Self>, width: f32) -> Div {
         let pal = self.pal();
         let label = div()
             .h(px(DETAIL_LABEL_H))
@@ -14197,6 +14510,22 @@ impl Root {
             .flex()
             .flex_col()
             .gap(px(6.));
+        let wrap = move |body: Stateful<Div>| div()
+            .w(px(width))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(pal.card))
+            .overflow_hidden()
+            .child(label)
+            .child(body);
+
+        let multi_paths = self.detail_target_paths();
+        if multi_paths.len() >= 2 {
+            return wrap(self.detail_multi_body(window, body, cx, width, multi_paths));
+        }
+
         match self.nav.selected.clone() {
             None => {
                 if self.detail_state.for_path.is_some() {
@@ -14406,7 +14735,7 @@ impl Root {
                 body = body.child(tag_row);
                 if is_file {
                     // 直接输入标签的小框（回车添加多个，用逗号/空格分开）。
-                    self.sync_detail_input(&self.detail_state.tag_input.clone(), DetailField::Tag, &path, cx);
+                    self.sync_detail_input(&self.detail_state.tag_input.clone(), DetailField::Tag, &path, window, cx);
                     body = body.child(
                         div()
                             .w_full()
@@ -14423,7 +14752,7 @@ impl Root {
                         .gap(px(6.))
                         .child(div().text_size(px(12.0)).text_color(rgb(pal.weak)).child(tr("备注"))),
                 );
-                self.sync_detail_input(&self.detail_state.notes_input.clone(), DetailField::Notes, &path, cx);
+                self.sync_detail_input(&self.detail_state.notes_input.clone(), DetailField::Notes, &path, window, cx);
                 body = body.child(
                         div()
                             .w_full()
@@ -14447,7 +14776,7 @@ impl Root {
                             )
                         }),
                 );
-                self.sync_detail_input(&self.detail_state.source_input.clone(), DetailField::Source, &path, cx);
+                self.sync_detail_input(&self.detail_state.source_input.clone(), DetailField::Source, &path, window, cx);
                 body = body.child(
                         div()
                             .w_full()
@@ -14539,16 +14868,346 @@ impl Root {
             }
         }
 
-        div()
-            .w(px(width))
-            .flex_shrink_0()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(pal.card))
-            .overflow_hidden()
-            .child(label)
-            .child(body)
+        wrap(body)
+    }
+
+    /// 当前有序的多选路径（按列表顺序，不在当前列表里的补在后面并排序，保证每次渲染顺序稳定）。
+    fn detail_target_paths(&self) -> Vec<PathBuf> {
+        if self.selection.paths.len() < 2 {
+            return Vec::new();
+        }
+        let mut out: Vec<PathBuf> = Vec::with_capacity(self.selection.paths.len());
+        for e in &self.nav.entries {
+            if self.selection.paths.contains(&e.path) && !out.contains(&e.path) {
+                out.push(e.path.clone());
+            }
+        }
+        let mut extra: Vec<PathBuf> = self.selection.paths.iter().filter(|p| !out.contains(p)).cloned().collect();
+        extra.sort();
+        out.extend(extra);
+        out
+    }
+
+    /// 多选详情：叠放错位的多卡片预览 + 聚合属性 + 批量评分/标签/备注/来源。
+    fn detail_multi_body(&mut self, window: &Window, mut body: Stateful<Div>, cx: &mut Context<Self>, width: f32, paths: Vec<PathBuf>) -> Stateful<Div> {
+        let pal = self.pal();
+        // 用一个不可能是真实文件名的哨兵占位，并关掉单图统计定时器，避免多选时后台还去算某一张图的直方图。
+        let sentinel = PathBuf::from("<cubby-multi-selection>");
+        if self.detail_state.for_path.as_ref() != Some(&sentinel) {
+            self.detail_state.for_path = Some(sentinel);
+            self.detail_state.editing = None;
+        }
+        self.detail_state.stats_due = None;
+
+        let items: Vec<Option<Entry>> = paths
+            .iter()
+            .map(|p| self.nav.entries.iter().find(|e| &e.path == p).cloned().or_else(|| Entry::read(p.clone()).ok()))
+            .collect();
+        let summary = summarize_selection(&paths, &items, &self.thumb.dims, &self.store.settings.tags, &self.store.settings.ratings);
+        let total = paths.len();
+        let all_files = items.iter().flatten().all(|e| !e.dir);
+
+        // 1. 叠放预览：主选中放最前面一张，其余最多再挑 3 张在后面向两侧和上方错开。
+        let front = self.nav.selected.clone().filter(|p| paths.contains(p)).unwrap_or_else(|| paths[0].clone());
+        let mut picked: Vec<PathBuf> = vec![front.clone()];
+        for p in &paths {
+            if p != &front && picked.len() < 4 {
+                picked.push(p.clone());
+            }
+        }
+        for p in &picked {
+            let tp = items.iter().flatten().find(|e| &e.path == p)
+                .map(|e| e.thumb_path().to_path_buf()).unwrap_or_else(|| p.clone());
+            self.request_thumb(tp);
+        }
+
+        let inner_w = (width - 24.).max(60.);
+        let cw = (inner_w * 0.72).min(206.).max(92.);
+        let ch = 154.0;
+        let margin_x = ((inner_w - cw) / 2.).max(4.);
+        let side_dx = (margin_x - 6.).max(8.);
+        // (相对居中偏移 dx, 顶部 y, 不透明度)，按从后往前的绘制顺序排列。
+        let positions: Vec<(f32, f32, f32)> = match picked.len() {
+            2 => vec![(-side_dx * 0.75, 8., 0.86), (0., 28., 1.0)],
+            3 => vec![(-side_dx, 10., 0.84), (side_dx, 10., 0.88), (0., 28., 1.0)],
+            _ => vec![(0., 2., 0.78), (-side_dx, 12., 0.84), (side_dx, 12., 0.90), (0., 28., 1.0)],
+        };
+        let mut stack = div().id("detail-multi-stack").w_full().h(px(192.)).relative();
+        let draw_paths: Vec<&PathBuf> = picked.iter().rev().collect();
+        for (i, (dx, top, alpha)) in positions.iter().enumerate() {
+            let Some(p) = draw_paths.get(i) else { break };
+            let is_front = i + 1 == draw_paths.len();
+            let entry = items.iter().flatten().find(|e| &e.path == *p);
+            let tp = entry.map(|e| e.thumb_path().to_path_buf()).unwrap_or_else(|| p.to_path_buf());
+            let thumb_image = self.thumb.thumbs.get(&tp).or_else(|| self.thumb.thumbs.get(*p)).cloned();
+            let mut card = div()
+                .absolute()
+                .left(px(margin_x + dx))
+                .top(px(*top))
+                .w(px(cw))
+                .h(px(ch))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(if is_front { pal.accent } else { pal.line }))
+                .bg(rgb(pal.widget))
+                .shadow_md()
+                .overflow_hidden()
+                .opacity(*alpha)
+                .flex()
+                .items_center()
+                .justify_center();
+            if let Some(image) = thumb_image {
+                card = card.child(img(image).w_full().h_full().object_fit(ObjectFit::Cover));
+            } else {
+                let is_dir = entry.map(|e| e.dir).unwrap_or(false);
+                let badge = entry.map(|e| backend::format_badge(&e.name)).unwrap_or_else(|| "FILE".into());
+                card = card.child(
+                    div().flex().flex_col().items_center().gap(px(6.))
+                        .child(icon(if is_dir { "folder-open" } else { "image" }, 26.0, pal.weak))
+                        .child(div().text_size(px(11.0)).text_color(rgb(pal.weak)).child(if is_dir { "文件夹".to_string() } else { badge })),
+                );
+            }
+            stack = stack.child(card);
+        }
+        stack = stack.child(
+            div()
+                .absolute()
+                .right(px(2.))
+                .bottom(px(0.))
+                .h(px(20.))
+                .px(px(8.))
+                .rounded(px(10.))
+                .bg(rgb(pal.accent))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(rgb(0xffffff))
+                .child(format!("{total} 项")),
+        );
+        body = body.child(stack);
+
+        // 2. 标题与路径
+        let title = if all_files { format!("已选择 {total} 个文件") } else { format!("已选择 {total} 个项目") };
+        body = body.child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child(title));
+        let front_name = items.iter().flatten().find(|e| e.path == front)
+            .map(|e| e.name.clone())
+            .or_else(|| front.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        body = body.child(
+            div().w_full().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(11.0)).text_color(rgb(pal.weak))
+                .child(format!("主选中：{front_name}")),
+        );
+        let common_dir = common_parent_dir(&paths);
+        let reveal = common_dir.clone();
+        body = body.child(
+            div().w_full().flex().items_center().gap(px(4.))
+                .child(
+                    div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap()
+                        .text_size(px(11.0)).text_color(rgb(pal.weak))
+                        .child(match &common_dir {
+                            Some(dir) => ellipsis_middle(&dir.display().to_string(), 26),
+                            None => "分布在多个目录".to_string(),
+                        }),
+                )
+                .when(common_dir.is_some(), |d| {
+                    let Some(dir) = reveal else { return d };
+                    d.child(self.icon_btn("detail-reveal", "folder-open", 20., 20., pal.weak)
+                        .on_click(move |_, _, cx| cx.reveal_path(&dir)))
+                }),
+        );
+
+        // 3. 批量提示 + 评分（多选一致点亮，不一致空心；点击应用到全部选中项）
+        body = body.child(
+            div().text_size(px(11.0)).text_color(rgb(pal.weak))
+                .child(format!("批量修改：评分、标签、备注、来源将应用到全部 {total} 项")),
+        );
+        let mut stars = div().flex().items_center().gap(px(2.)).h(px(26.));
+        for n in 1u8..=5 {
+            let lit = summary.common_rating.is_some_and(|r| n <= r);
+            let color = if lit { 0xf2b84b } else { pal.line };
+            let targets = paths.clone();
+            let clear = summary.common_rating == Some(n);
+            stars = stars.child(
+                div()
+                    .id(SharedString::from(format!("multi-rating-{n}")))
+                    .w(px(20.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(pal.hover)))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let value = if clear { 0 } else { n };
+                        for p in &targets {
+                            if value == 0 {
+                                s.store.settings.ratings.remove(p);
+                            } else {
+                                s.store.settings.ratings.insert(p.clone(), value.clamp(1, 5));
+                            }
+                        }
+                        s.persist(cx);
+                        cx.notify();
+                    }))
+                    .child(icon("star", 16.0, color)),
+            );
+        }
+        let rating_text = match summary.common_rating {
+            Some(0) => tr("未评分").to_string(),
+            Some(r) => format!("{r} / 5"),
+            None => "评分不一".to_string(),
+        };
+        stars = stars.child(div().ml(px(4.)).text_size(px(11.0)).text_color(rgb(pal.weak)).child(rating_text));
+        body = body.child(stars);
+        body = body.child(div().w_full().h(px(1.)).bg(rgb(pal.line)));
+
+        // 4. 聚合属性
+        body = body.child(self.property("类型", tr(&summary.kind_text).to_string()));
+        if let Some(fmt) = &summary.format_text {
+            body = body.child(self.property("格式", fmt.clone()));
+        }
+        if let Some(size) = summary.total_size {
+            body = body.child(self.property("总大小", backend::human_size(size)));
+        }
+        if let Some(dims) = &summary.dims_text {
+            body = body.child(self.property("尺寸", dims.clone()));
+        }
+        if let Some((min, max)) = summary.modified_range {
+            if min == max {
+                body = body.child(self.property("修改时间", backend::format_time(min)));
+            } else {
+                let s_min = backend::format_time(min);
+                let s_max = backend::format_time(max);
+                let dmin = s_min.get(..10).unwrap_or(&s_min);
+                let dmax = s_max.get(..10).unwrap_or(&s_max);
+                body = body.child(self.property("修改范围", format!("{dmin} ~ {dmax}")));
+            }
+        }
+        body = body.child(div().w_full().h(px(1.)).bg(rgb(pal.line)));
+
+        // 5. 标签：公共标签可点 × 从全部移除；部分标签带人数标记，点 × 也从全部移除。
+        body = body.child(
+            div()
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(div().text_size(px(12.0)).text_color(rgb(pal.weak)).child(tr("标签")))
+                .child(self.icon_btn("add-tag", "plus", 18.0, 18.0, pal.weak)
+                    .on_click(cx.listener(|s, _, w, cx| s.show_dialog(Dialog::Tag, w, cx)))),
+        );
+        let mut tag_row = div().flex().flex_wrap().gap(px(6.)).flex_shrink_0();
+        for tag in &summary.common_tags {
+            let remove = tag.clone();
+            let targets = paths.clone();
+            tag_row = tag_row.child(
+                div()
+                    .id(SharedString::from(format!("multi-tag-{tag}")))
+                    .h(px(22.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(4.))
+                    .bg(rgb(pal.widget))
+                    .text_size(px(11.5))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(pal.hover)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| {
+                        for p in &targets {
+                            if let Some(tags) = s.store.settings.tags.get_mut(p) {
+                                tags.retain(|t| t != &remove);
+                            }
+                        }
+                        s.persist(cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }))
+                    .child(tag.clone())
+                    .child(icon("x", 9.0, pal.weak)),
+            );
+        }
+        for (tag, count) in &summary.partial_tags {
+            let remove = tag.clone();
+            let label = format!("{tag} ({count}/{total})");
+            let id_name = tag.clone();
+            let targets = paths.clone();
+            tag_row = tag_row.child(
+                div()
+                    .id(SharedString::from(format!("multi-part-tag-{id_name}")))
+                    .h(px(22.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .rounded(px(4.))
+                    .bg(rgb(pal.card))
+                    .border_1()
+                    .border_color(rgb(pal.line))
+                    .text_size(px(11.0))
+                    .text_color(rgb(pal.weak))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgb(pal.hover)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| {
+                        for p in &targets {
+                            if let Some(tags) = s.store.settings.tags.get_mut(p) {
+                                tags.retain(|t| t != &remove);
+                            }
+                        }
+                        s.persist(cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }))
+                    .child(label)
+                    .child(icon("x", 9.0, pal.weak)),
+            );
+        }
+        if summary.common_tags.is_empty() && summary.partial_tags.is_empty() {
+            tag_row = tag_row.child(div().text_size(px(11.0)).text_color(rgb(pal.weak)).child(tr("还没有标签")));
+        }
+        body = body.child(tag_row);
+
+        self.sync_detail_value(&self.detail_state.tag_input.clone(), DetailField::Tag, String::new(), window, cx);
+        body = body.child(
+            div()
+                .w_full()
+                .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.focus_detail_field(DetailField::Tag, w, cx)))
+                .child(self.detail_state.tag_input.clone()),
+        );
+
+        // 6. 备注 / 来源：全部相同时显示该值，不同时留空，保存时应用到全部选中项。
+        body = body.child(
+            div().flex().items_center().gap(px(6.))
+                .child(div().text_size(px(12.0)).text_color(rgb(pal.weak)).child(tr("备注"))),
+        );
+        let common_note = common_map_string(&self.store.settings.notes, &paths);
+        self.sync_detail_value(&self.detail_state.notes_input.clone(), DetailField::Notes, common_note, window, cx);
+        body = body.child(
+            div().w_full()
+                .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.focus_detail_field(DetailField::Notes, w, cx)))
+                .child(self.detail_state.notes_input.clone()),
+        );
+
+        let common_source = common_map_string(&self.store.settings.sources, &paths);
+        body = body.child(
+            div().flex().items_center().gap(px(6.))
+                .child(div().text_size(px(12.0)).text_color(rgb(pal.weak)).child(tr("来源")))
+                .when(!common_source.trim().is_empty(), |d| {
+                    let url = common_source.trim().to_string();
+                    d.child(self.icon_btn("detail-source-go", "external-link", 20., 20., pal.accent)
+                        .on_click(cx.listener(move |s, _, _, cx| s.open_url_external(url.clone(), cx))))
+                }),
+        );
+        self.sync_detail_value(&self.detail_state.source_input.clone(), DetailField::Source, common_source, window, cx);
+        body = body.child(
+            div().w_full()
+                .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.focus_detail_field(DetailField::Source, w, cx)))
+                .child(self.detail_state.source_input.clone()),
+        );
+
+        body
     }
 
     /// 直方图控件：一个圆角底框 + 若干竖向柱子（叠加 R/G/B 时半透明叠画）。
@@ -14596,15 +15255,24 @@ impl Root {
 
     /// 「备注 / 来源 / 标签」三个输入框：正在编辑时不动它（不覆盖用户正在打的字），
     /// 未编辑时把磁盘上那份塞进去（换选中文件时立刻显示对应的内容）。
-    fn sync_detail_input(&mut self, input: &Entity<TextInput>, field: DetailField, path: &PathBuf, cx: &mut Context<Self>) {
+    fn sync_detail_input(&mut self, input: &Entity<TextInput>, field: DetailField, path: &PathBuf, window: &Window, cx: &mut Context<Self>) {
         let want = match field {
             DetailField::Tag => String::new(),
             DetailField::Notes => self.store.settings.notes.get(path).cloned().unwrap_or_default(),
             DetailField::Source => self.store.settings.sources.get(path).cloned().unwrap_or_default(),
         };
-        // 正在编辑的框不动它（避免覆盖用户正在打的字）；切到别的文件后再回来也能对上。
-        if self.detail_state.editing == Some(field) {
+        self.sync_detail_value(input, field, want, window, cx);
+    }
+
+    fn sync_detail_value(&mut self, input: &Entity<TextInput>, field: DetailField, want: String, window: &Window, cx: &mut Context<Self>) {
+        // 直接按窗口真实焦点判断「正在编辑」：TextInput 内部点击会 stop_propagation，
+        // 外层包 div 的 mouse_down 收不到，若只靠 editing 标志会把刚输入的字重置回空。
+        if input.read(cx).focus.is_focused(window) {
+            self.detail_state.editing = Some(field);
             return;
+        }
+        if self.detail_state.editing == Some(field) {
+            self.detail_state.editing = None;
         }
         let current = input.read(cx).content.to_string();
         if current == want {
@@ -14633,6 +15301,62 @@ impl Root {
 
     /// 回车提交三个输入框之一。
     fn detail_submit(&mut self, field: DetailField, cx: &mut Context<Self>) {
+        let multi_targets = self.detail_target_paths();
+        if multi_targets.len() >= 2 {
+            let (input, text) = match field {
+                DetailField::Tag => (self.detail_state.tag_input.clone(), self.detail_state.tag_input.read(cx).content.to_string()),
+                DetailField::Notes => (self.detail_state.notes_input.clone(), self.detail_state.notes_input.read(cx).content.to_string()),
+                DetailField::Source => (self.detail_state.source_input.clone(), self.detail_state.source_input.read(cx).content.to_string()),
+            };
+            let text = text.trim().to_string();
+            let count = multi_targets.len();
+            match field {
+                DetailField::Tag => {
+                    let tags: Vec<String> = text.split(|c: char| c == ',' || c == '，' || c == ';' || c == '；').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+                    if !tags.is_empty() {
+                        for p in &multi_targets {
+                            let entry = self.store.settings.tags.entry(p.clone()).or_default();
+                            for tag in &tags {
+                                if !entry.iter().any(|t| t == tag) { entry.push(tag.clone()); }
+                            }
+                        }
+                        self.persist(cx);
+                        self.status = format!("已给 {count} 个选中项加上标签");
+                        self.status_bad = false;
+                    }
+                    input.update(cx, |i, cx| i.set(String::new(), cx));
+                }
+                DetailField::Notes => {
+                    for p in &multi_targets {
+                        if text.is_empty() {
+                            self.store.settings.notes.remove(p);
+                        } else {
+                            self.store.settings.notes.insert(p.clone(), text.clone());
+                        }
+                    }
+                    self.persist(cx);
+                    self.status = format!("备注已应用到 {count} 个选中项");
+                    self.status_bad = false;
+                    input.update(cx, |i, cx| i.set(text, cx));
+                }
+                DetailField::Source => {
+                    for p in &multi_targets {
+                        if text.is_empty() {
+                            self.store.settings.sources.remove(p);
+                        } else {
+                            self.store.settings.sources.insert(p.clone(), text.clone());
+                        }
+                    }
+                    self.persist(cx);
+                    self.status = if text.is_empty() { format!("已清除 {count} 个选中项的来源") } else { format!("来源已保存到 {count} 个选中项") };
+                    self.status_bad = false;
+                    input.update(cx, |i, cx| i.set(text, cx));
+                }
+            }
+            self.detail_state.editing = None;
+            cx.notify();
+            return;
+        }
         let Some(path) = self.nav.selected.clone() else { return };
         let (input, text) = match field {
             DetailField::Tag => (self.detail_state.tag_input.clone(), self.detail_state.tag_input.read(cx).content.to_string()),
@@ -14762,23 +15486,77 @@ impl Root {
         }
     }
 
+    fn open_normal_convert(&mut self, paths:Vec<PathBuf>, cx:&mut Context<Self>) {
+        if paths.is_empty() || self.export_state.convert_progress.is_some() {return;}
+        self.close_menus();
+        self.export_state.resize=None;
+        self.export_state.convert=Some((paths,detail::ConvertTarget::NormalRg));
+        cx.notify();
+    }
+
     fn convert_panel(&mut self, cx:&mut Context<Self>) -> Div {
         use detail::ConvertTarget as F;
         let pal=self.pal();
         let Some((paths,format))=&self.export_state.convert else {return div()};
         let (format,n)=(*format,paths.len());
+        let resizing=self.export_state.resize.is_some();
         let first=&paths[0];
         let name=first.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let output=first.with_extension(format.ext()).file_name().unwrap_or_default().to_string_lossy().to_string();
+        let normal=F::NORMAL.contains(&format);
+        let output=format!("{}{}.{}",first.file_stem().unwrap_or_default().to_string_lossy(),format.suffix(),format.ext());
         let progress=self.export_state.convert_progress;
         let options=F::ALL.iter().enumerate().map(|(i,f)|(f.label().to_owned(),*f==format,i as u8)).collect();
         let mut card=div().w(px(430.)).p(px(18.)).flex().flex_col().gap(px(10.)).bg(rgb(pal.card))
             .rounded(px(10.)).shadow_lg().text_color(rgb(pal.text)).text_size(px(12.))
             .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
             .child(div().flex().items_center().gap(px(8.)).child(icon("image",16.,pal.accent))
-                .child(tr("图片格式转换")).child(div().flex_1()).child(format!("{n} 张")))
+                .child(tr(if normal {"法线转换"}else if resizing {"批量调整图片尺寸"}else{"图片格式转换"})).child(div().flex_1()).child(format!("{n} 张")))
             .child(div().text_ellipsis().whitespace_nowrap().overflow_hidden().text_color(rgb(pal.weak)).child(name))
-            .child(tr("输出格式"))
+            ;
+        if let Some(fields)=&self.export_state.resize {
+            let rule=fields.rule(cx);
+            let mode=fields.mode;
+            let small=fields.small;
+            let preview=if let Some(spec)=rule {
+                let dims=self.thumb.dims.get(first).copied();
+                match dims {
+                    Some((w,h))=>{let (x,y)=spec.output(w,h);format!("首张预览   {w} × {h}  →  {x} × {y} px")},
+                    None=>format!("目标   {} × {} px",spec.width,spec.height)
+                }
+            }else{"宽高须为 1–32768 的整数，目标不超过 1 亿像素".into()};
+            let mut presets=div().flex().gap(px(5.));
+            for (id,w,h) in [("small",854,480),("medium",1280,720),("large",1920,1080),("uhd",3840,2160)] {
+                presets=presets.child(self.button(id,format!("{w}×{h}")).on_click(cx.listener(move|s,_,_,cx|{
+                    if let Some(f)=&s.export_state.resize {f.set(w,h,cx);}
+                    cx.notify();
+                })));
+            }
+            card=card.child(presets).child(fields.row())
+                .child(self.export_option_row("resize-mode",["适应 · 等比","填充 · 居中裁切","拉伸"].iter().enumerate()
+                    .map(|(i,t)|(t.to_string(),mode==i as u8,i as u8)).collect(),|s,i,cx|{
+                      if let Some(f)=&mut s.export_state.resize {f.mode=i;} cx.notify();
+                    },cx))
+                .child(self.button("shrink-only",if small {"✓ 仅缩小，不放大"}else{"允许放大"}).on_click(cx.listener(|s,_,_,cx|{
+                    if let Some(f)=&mut s.export_state.resize {f.small=!f.small;} cx.notify();
+                })))
+                .child(div().p(px(9.)).rounded(px(6.)).bg(rgb(pal.bg)).child(preview))
+                .child(div().text_size(px(11.)).text_color(rgb(pal.weak)).child("原目录另存副本 · 文件名附尺寸 · 其他格式转 PNG 静帧"));
+        } else if normal {
+            card=card.child(self.export_option_row("normal-operation", F::NORMAL.iter().enumerate()
+                .map(|(i,f)|(tr(f.label()).to_string(),*f==format,i as u8)).collect(), |s,i,cx|{
+                    if s.export_state.convert_progress.is_none() {
+                        if let Some((_,f))=&mut s.export_state.convert {*f=F::NORMAL[i as usize];}
+                        cx.notify();
+                    }
+                },cx))
+                .child(div().text_size(px(11.)).text_color(rgb(pal.weak)).child(tr(if format==F::NormalFlip {
+                    "翻转绿色通道 · DirectX ↔ OpenGL"
+                } else {"从 R、G 重建正向 Z · 保留透明度"})))
+                .child(div().p(px(10.)).rounded(px(6.)).bg(rgb(pal.bg)).overflow_hidden()
+                    .child(div().whitespace_nowrap().text_ellipsis().overflow_hidden().child(output))
+                    .child(div().text_size(px(11.)).text_color(rgb(pal.weak)).child(tr("原图目录 · 保持尺寸 · 重名自动编号"))));
+        } else {
+            card=card.child(tr("输出格式"))
             .child(self.export_option_row("image-format",options, |s,i,cx|{
                 if s.export_state.convert_progress.is_none() {
                     if let Some((_,f))=&mut s.export_state.convert {*f=F::ALL[i as usize];}
@@ -14788,22 +15566,24 @@ impl Root {
             .child(div().rounded(px(6.)).p(px(10.)).bg(rgb(pal.bg)).flex().flex_col().gap(px(5.))
                 .child(div().whitespace_nowrap().overflow_hidden().text_ellipsis().child(output))
                 .child(div().text_size(px(11.)).text_color(rgb(pal.weak)).child(tr("原图目录 · 保持尺寸 · 重名自动编号")))
+                .when(format==F::Tx,|d|d.child(tr("分块 TIFF · 多级纹理 · 不转换色彩空间")))
                 .when(matches!(format,F::Jpeg|F::Bmp),|d|d.child(tr("透明区域填充白色"))));
+        }
         if let Some((done,total))=progress {
             card=card.child(div().h(px(5.)).rounded(px(3.)).bg(rgb(pal.line))
                 .child(div().h_full().w(relative(done as f32 / total as f32)).bg(rgb(pal.accent))))
-                .child(format!("正在转换 {done} / {total}"));
+                .child(format!("正在转换 {done} / {total}")).child(self.task_buttons("convert-panel",&self.convert_control,cx));
         } else {
             card=card.child(div().flex().justify_end().gap(px(8.))
                 .child(self.button("cancel-convert",tr("取消")).on_click(cx.listener(|s,_,_,cx|{
-                    s.export_state.convert=None;cx.notify();
+                    s.export_state.convert=None;s.export_state.resize=None;cx.notify();
                 })))
-                .child(self.button("confirm-convert",format!("{} ({n})",tr("开始转换"))).bg(rgb(pal.accent)).text_color(rgb(0xffffff))
+                .child(self.button("confirm-convert",format!("{} ({n})",tr(if resizing {"调整尺寸"}else{"开始转换"}))).bg(rgb(pal.accent)).text_color(rgb(0xffffff))
                     .on_click(cx.listener(|s,_,_,cx|s.start_convert(cx)))));
         }
         div().absolute().inset_0().occlude().bg(rgba(0x00000088)).flex().items_center().justify_center()
             .on_mouse_down(MouseButton::Left,cx.listener(|s,_,_,cx|{
-                if s.export_state.convert_progress.is_none() {s.export_state.convert=None;cx.notify();}
+                if s.export_state.convert_progress.is_none() {s.export_state.convert=None;s.export_state.resize=None;cx.notify();}
                 cx.stop_propagation();
             })).child(card)
     }
@@ -14811,15 +15591,25 @@ impl Root {
     fn start_convert(&mut self, cx: &mut Context<Self>) {
         if self.export_state.convert_progress.is_some() {return;}
         let Some((sources,target))=self.export_state.convert.clone() else {return};
+        let resize=if let Some(f)=&self.export_state.resize {
+            let Some(rule)=f.rule(cx) else{return};
+            Some(rule)
+        }else{None};
         let total=sources.len();
+        self.convert_control=Default::default();
+        let control=self.convert_control.clone();
         self.export_state.convert_progress=Some((0,total));
         cx.notify();
         cx.spawn(async move |this,cx| {
             let mut failed=0;
             let mut first=None;
+            let mut completed=0;
             for (i,path) in sources.into_iter().enumerate() {
+                while control.paused() && !control.cancelled() { gpui::Timer::after(Duration::from_millis(50)).await; }
+                if control.cancelled(){ break; }
+                completed+=1;
                 let result=cx.background_executor().spawn(async move {
-                    detail::convert_image(&path,target).map_err(|e|format!("{} · {e}",path.display()))
+                    detail::convert_sized(&path,target,resize).map_err(|e|format!("{} · {e}",path.display()))
                 }).await;
                 if let Err(error)=result {failed+=1; first.get_or_insert(error);}
                 if this.update(cx,|s,cx| {
@@ -14829,10 +15619,11 @@ impl Root {
             }
             let _=this.update(cx,|s,cx|{
                 s.export_state.convert_progress=None;
-                s.export_state.convert=None;
-                if failed<total {s.reload(cx);}
+                s.export_state.convert=None;s.export_state.resize=None;
+                if failed<completed {s.refresh_light(cx);}
                 s.status_bad=failed>0;
-                s.status=format!("{} · 已转换 {} / {} 张",target.label(),total-failed,total);
+                s.status=format!("{} · 已转换 {} / {} 张",if resize.is_some() {"调整尺寸"}else{target.label()},completed-failed,total);
+                if completed<total {s.status.push_str(" · 已取消剩余任务");}
                 if let Some(error)=first {s.status.push_str(&format!(" · 失败 {failed} 张 · {error}"));}
                 cx.notify();
             });
@@ -15006,7 +15797,7 @@ impl Root {
         let pal = self.pal();
         let single = self.selection.paths.len() <= 1;
         let has_selection = self.nav.selected.is_some();
-        let has_clipboard = self.clipboard.is_some();
+        let has_clipboard = (self.clipboard.is_some() && self.clipboard_sequence==clipboard_import::sequence()) || clipboard_import::available();
         // 序列卡片和视频卡片才有「导出视频…」（egui 版右键同款）。
         let exportable = self.nav.selected
             .as_ref()
@@ -15016,6 +15807,23 @@ impl Root {
                     || entry.kind == serpent_core::MediaKind::Video
             })
             .cloned();
+        // 导出视频收所有选中的视频 / 序列（多选整批依次导出）；顺序按网格里的先后排，和转换音频一致。
+        let export_items: Vec<export::VideoSource> = {
+            let mut seen = std::collections::HashSet::new();
+            let mut list: Vec<export::VideoSource> = self.grid_state.visible
+                .iter()
+                .filter_map(|&i| self.nav.entries.get(i))
+                .filter(|entry| !entry.dir && self.selection.paths.contains(&entry.path))
+                .filter_map(entry_video_source)
+                .filter(|src| seen.insert(src.source_path().to_path_buf()))
+                .collect();
+            if list.is_empty() {
+                if let Some(src) = exportable.as_ref().and_then(entry_video_source) {
+                    list.push(src);
+                }
+            }
+            list
+        };
         // 转换音频收所有选中的视频（多选整批）；没多选就是右键的那一个。
         // 顺序按网格里的先后排，和拼贴同一套取法。
         let mut audio_sources: Vec<PathBuf> = self.grid_state.visible
@@ -15042,12 +15850,12 @@ impl Root {
             ("card-cut", "scissors", "剪切", "Ctrl+X", false),
             ("card-copy", "files", "复制", "Ctrl+C", false),
             ("card-paste", "clipboard-paste", "粘贴", "Ctrl+V", false),
-            ("card-rename", "pencil", "改名", "F2", false),
+            ("card-rename", "pencil", if single {"改名"} else {"批量重命名…"}, "F2", false),
             ("card-delete", "trash", "删除", "Delete", true),
         ] {
             let enabled = match id {
                 "card-paste" => has_clipboard,
-                "card-rename" => has_selection && single,
+                "card-rename" => has_selection,
                 _ => has_selection,
             };
             let mut item = self.menu_item_key(id, icon_name, label, hint, danger);
@@ -15122,12 +15930,25 @@ impl Root {
                 if !sources.contains(path) {sources.push(path.clone());}
             }
             if !sources.is_empty() {
+                let normals=sources.clone();
+                menu=menu.child(self.menu_item("normal-convert","image","法线转换…",false)
+                    .on_click(cx.listener(move|s,_,_,cx|s.open_normal_convert(normals.clone(),cx))));
+                let resized=sources.clone();
+                menu=menu.child(self.menu_item("image-resize","maximize","批量调整图片尺寸…",false)
+                    .on_click(cx.listener(move|s,_,_,cx|{
+                        s.close_menus();
+                        let fields=SizeFields::new(1920,1080,s.store.settings.dark,cx);
+                        s.export_state.resize=Some(fields);
+                        s.export_state.convert=Some((resized.clone(),detail::ConvertTarget::Png));
+                        cx.notify();
+                    })));
                 menu=menu.child(self.menu_item("image-convert","image","图片格式转换…",false)
                     .on_click(cx.listener(move|s,_,_,cx|{
                         s.close_menus();
                         let format=if sources.iter().all(|p|render::ext_of(p)=="png") {
                             detail::ConvertTarget::Webp
                         } else {detail::ConvertTarget::Png};
+                        s.export_state.resize=None;
                         s.export_state.convert=Some((sources.clone(),format));
                         cx.notify();
                     })));
@@ -15170,9 +15991,14 @@ impl Root {
                 );
             }
         }
-        if let Some(entry) = exportable.clone() {
-            menu = menu.child(self.menu_item("menu-export", "video", "导出视频…", false).on_click(cx.listener(move |s, _, _, cx| {
-                s.open_export(&entry, cx);
+        if !export_items.is_empty() {
+            let label = if export_items.len() > 1 {
+                format!("导出视频（{} 个）…", export_items.len())
+            } else {
+                "导出视频…".to_string()
+            };
+            menu = menu.child(self.menu_item("menu-export", "video", label.as_str(), false).on_click(cx.listener(move |s, _, _, cx| {
+                s.open_export(export_items.clone(), cx);
             })));
         }
         if !audio_sources.is_empty() {
@@ -15470,7 +16296,12 @@ impl Root {
     }
 
     /// 画布上的指针移动：平移视图 / 拖卡片 / 框选（空白层和卡片都走它）。
-    fn canvas_pointer_move(&mut self, e: &MouseMoveEvent, target: CanvasTarget, cx: &mut Context<Self>) {
+    // The floating board shares data with Root. Invalidate only the originating
+    // window during pointer interaction so the asset grid stays untouched.
+    fn refresh_canvas(target:CanvasTarget, window:&mut Window, cx:&mut Context<Self>) {
+        if target==CanvasTarget::Board { window.refresh(); } else { cx.notify(); }
+    }
+    fn canvas_pointer_move(&mut self, e: &MouseMoveEvent, target: CanvasTarget, window: &mut Window, cx: &mut Context<Self>) {
         // 中间键拖拽平移：GPUI 的 `dragging()` 只认左键，中键得单独放行。
         let panning = matches!(self.canvas.canvas_drag, Some(CanvasDrag::Pan { .. }))
             && e.pressed_button == Some(MouseButton::Middle);
@@ -15556,10 +16387,10 @@ impl Root {
                 }
             }
         }
-        cx.notify();
+        Self::refresh_canvas(target,window,cx);
     }
 
-    fn canvas_pointer_up(&mut self, target: CanvasTarget, cx: &mut Context<Self>) {
+    fn canvas_pointer_up(&mut self, target: CanvasTarget, window: &mut Window, cx: &mut Context<Self>) {
         let dragged = matches!(self.canvas.canvas_press, Some((_, _, true)));
         let drag = self.canvas.canvas_drag.take();
         self.canvas.canvas_press = None;
@@ -15572,9 +16403,9 @@ impl Root {
         }
         // 框选：选中集在拖动过程中已经实时更新，松手不写画布文件。
         if !matches!(drag, Some(CanvasDrag::Marquee { .. })) && dragged {
-            self.save_canvas(target);
+            if target==CanvasTarget::Board {self.persist_board(cx);} else {self.save_canvas(target);}
         }
-        cx.notify();
+        Self::refresh_canvas(target,window,cx);
     }
 
     /// 画布视图（主窗内容区 / 悬浮画布窗口共用）。
@@ -15599,8 +16430,6 @@ impl Root {
         let names = doc.names;
         let zoom = doc.zoom.clamp(0.08, 4.0);
         let aspects = self.canvas_aspects(&doc);
-        let paths: Vec<PathBuf> = doc.items.iter().map(|i| i.path.clone()).collect();
-        for path in &paths { self.request_thumb(path.clone()); }
         let view_w = viewport.0.max(1.);
         let view_h = viewport.1.max(1.);
         // 视口原点（窗口坐标）在 prepaint 里量，缩放要按指针位置锚定。
@@ -15613,8 +16442,8 @@ impl Root {
             .relative()
             .size_full()
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                if target == CanvasTarget::Board && s.mark_down(e,cx) { return; }
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                if target == CanvasTarget::Board && s.mark_down(e,window,cx) { return; }
                 // 左键在空白处拖 = 框选（用户 2026-12-19：左键不再平移画布，平移改用中键）。
                 let (ox, oy) = s.canvas_origin_of(target);
                 let (mx, my) = (f32::from(e.position.x), f32::from(e.position.y));
@@ -15639,15 +16468,15 @@ impl Root {
                 });
                 s.canvas.canvas_press = Some((mx, my, false));
                 s.canvas.canvas_menu = None;
-                cx.notify();
+                Self::refresh_canvas(target,window,cx);
             }))
-            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| s.canvas_pointer_move(e, target, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(move |s, _, _, cx| s.canvas_pointer_up(target, cx)))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(move |s, _, _, cx| {
-                if s.canvas.canvas_drag.is_some() { s.canvas_pointer_up(target,cx); }
+            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, window, cx| s.canvas_pointer_move(e, target, window,cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(move |s, _, window, cx| s.canvas_pointer_up(target,window,cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(move |s, _, window, cx| {
+                if s.canvas.canvas_drag.is_some() { s.canvas_pointer_up(target,window,cx); }
             }))
             // 中键按住拖 = 平移画布（不挑落点，压在卡片上也能拖；用户 2026-12-17）。
-            .on_mouse_down(MouseButton::Middle, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Middle, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
                 let pan = s.canvas_doc(target);
                 s.canvas.canvas_drag = Some(CanvasDrag::Pan {
                     start_pan: (pan.pan_x, pan.pan_y),
@@ -15656,15 +16485,16 @@ impl Root {
                 s.canvas.canvas_press = Some((f32::from(e.position.x), f32::from(e.position.y), false));
                 s.canvas.canvas_menu = None;
                 cx.stop_propagation();
-                cx.notify();
+                Self::refresh_canvas(target,window,cx);
             }))
-            .on_mouse_up(MouseButton::Middle, cx.listener(move |s, _, _, cx| s.canvas_pointer_up(target, cx)))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+            .on_mouse_up(MouseButton::Middle, cx.listener(move |s, _, window, cx| s.canvas_pointer_up(target,window,cx)))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                if target==CanvasTarget::Board {s.board_right_mark(e);}
                 s.canvas.canvas_menu = Some((target, None, e.position));
                 s.menu.menu_at = None;
                 s.canvas.canvas_press = None;
                 cx.stop_propagation();
-                cx.notify();
+                Self::refresh_canvas(target,window,cx);
             }))
             .on_drop(cx.listener(move |s, paths: &ExternalPaths, window, cx| {
                 if target != CanvasTarget::Board { return; }
@@ -15675,7 +16505,7 @@ impl Root {
                 s.add_paths_to_board(paths.paths().to_vec(), at, cx);
                 cx.stop_propagation();
             }))
-            .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, _, cx| {
+            .on_scroll_wheel(cx.listener(move |s, e: &ScrollWheelEvent, window, cx| {
                 let dy = match e.delta {
                     ScrollDelta::Pixels(p) => f32::from(p.y),
                     ScrollDelta::Lines(p) => p.y * 42.0,
@@ -15693,7 +16523,7 @@ impl Root {
                 doc.pan_y = wy - my / new;
                 doc.zoom = new;
                 cx.stop_propagation();
-                cx.notify();
+                Self::refresh_canvas(target,window,cx);
             }));
         let mut body = div().relative().w_full().h_full();
         // 内容层：所有卡片按 world → screen 变换摆进来。
@@ -15705,6 +16535,11 @@ impl Root {
             let sw = (w * zoom).max(12.);
             let sh = (h * zoom).max(12.);
             if sx > view_w || sy > view_h || sx + sw < -60. || sy + sh < -60. { continue; }
+            if self.thumb.thumbs.contains_key(&item.path) {
+                self.thumb.thumb_used.insert(item.path.clone(),self.thumb.frame);
+            } else {
+                self.request_thumb(item.path.clone());
+            }
             body = body.child(self.canvas_card(target, item, sx, sy, sw, sh, zoom, names, cx));
         }
         // 画布背景就是一片干净的深色：点阵是上一版的效果，用户 2026-11-22
@@ -15811,8 +16646,8 @@ impl Root {
             .flex_col()
             .overflow_hidden()
             .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                if target == CanvasTarget::Board && s.mark_down(e,cx) { return; }
+            .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
+                if target == CanvasTarget::Board && s.mark_down(e,window,cx) { return; }
                 if e.click_count >= 2 && video {
                     s.board_toggle_video(path.clone(),cx);
                     cx.stop_propagation();
@@ -15840,10 +16675,11 @@ impl Root {
                 s.canvas.canvas_menu = None;
                 s.menu.menu_at = None;
                 cx.stop_propagation();
-                cx.notify();
+                Self::refresh_canvas(target,window,cx);
             }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+            .on_mouse_down(MouseButton::Right, cx.listener(move |s, e: &MouseDownEvent, window, cx| {
                 if target == CanvasTarget::Board {
+                    if s.board_right_mark(e) {cx.stop_propagation();Self::refresh_canvas(target,window,cx);return;}
                     if !s.canvas.editor.cards.contains(&path_right) {
                         s.canvas.editor.clear_selection();
                         s.canvas.editor.cards.insert(path_right.clone());
@@ -15856,11 +16692,11 @@ impl Root {
                 s.canvas.canvas_press = None;
                 s.canvas.canvas_drag = None;
                 cx.stop_propagation();
-                cx.notify();
+                Self::refresh_canvas(target,window,cx);
             }))
             // 卡片的 move/up 也接一遍：指针压在卡片上时，事件不一定冒泡到空白层。
-            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| s.canvas_pointer_move(e, target, cx)))
-            .on_mouse_up(MouseButton::Left, cx.listener(move |s, _, _, cx| s.canvas_pointer_up(target, cx)));
+            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, window, cx| s.canvas_pointer_move(e, target, window,cx)))
+            .on_mouse_up(MouseButton::Left, cx.listener(move |s, _, window, cx| s.canvas_pointer_up(target,window,cx)));
         // 尺寸全部用显式像素：卡片是绝对定位 + flex 列，`size_full()`/`w_full()`
         // 在这一层会被算成 0（父层宽高由绝对定位推导），画面就只剩边框和名字。
         let fh = (h - caption_h).max(1.);
@@ -15986,7 +16822,8 @@ impl Root {
         }
         self.canvas.board = doc;
         if added > 0 {
-            self.save_canvas(CanvasTarget::Board);
+            self.persist_board(cx);
+            if self.status_bad {cx.notify();return;}
             self.status = format!("已加入参考画布：{added} 项（共 {} 项）", self.canvas.board.items.len());
             self.status_bad = false;
         }
@@ -15999,7 +16836,8 @@ impl Root {
         match kind {
             BoardPrompt::Label => self.label_preset(),
             BoardPrompt::Save => self.canvas.board_file.clone().unwrap_or_else(|| base.join("画布.cubby-canvas")).display().to_string(),
-            BoardPrompt::Export => base.join("画布.png").display().to_string(),
+            BoardPrompt::Export => unique_export_path_ext(&base,"画布","png").display().to_string(),
+            BoardPrompt::Selection | BoardPrompt::Branch => unique_export_path_ext(&base,"画布选区","png").display().to_string(),
         }
     }
 
@@ -16058,10 +16896,17 @@ impl Root {
                     Err(err) => { self.status = format!("保存失败：{err}"); self.status_bad = true; }
                 }
             }
-            BoardPrompt::Export => {
-                if path.extension().is_none() { path.set_extension("png"); }
-                if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
-                self.canvas_export(CanvasTarget::Board, path, cx);
+            BoardPrompt::Export | BoardPrompt::Selection | BoardPrompt::Branch => {
+                if !path.extension().is_some_and(|v|v.eq_ignore_ascii_case("png")) {path.set_extension("png");}
+                if path.exists() {
+                    self.status="导出文件已存在，请换个名称".into();
+                    self.status_bad=true;
+                    self.canvas.board_prompt=Some((kind,input));
+                    cx.notify();
+                    return;
+                }
+                if let Some(dir)=path.parent(){let _=std::fs::create_dir_all(dir);}
+                self.canvas_export(kind,path,cx);
             }
         }
         cx.notify();
@@ -16101,7 +16946,8 @@ impl Root {
     /// 「画布」的智能文件夹（链接，不复制文件）里，行首图标用画布。
     fn remember_canvas(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         if let Some(smart) = self.store.settings.smart.iter_mut().find(|smart| is_canvas_favorite(smart)) {
-            if !smart.items.iter().any(|item| item == path) { smart.items.push(path.to_path_buf()); }
+            if smart.items.iter().any(|item|item==path) { return; }
+            smart.items.push(path.to_path_buf());
         } else {
             self.store.settings.smart.push(backend::SmartFolder {
                 name: "画布".to_string(),
@@ -16111,7 +16957,11 @@ impl Root {
             });
         }
         self.persist(cx);
-        self.refresh_light(cx);
+        if let Page::Smart(i)=self.nav.page {
+            if self.store.settings.smart.get(i).is_some_and(is_canvas_favorite) {
+                if let Ok(entry)=Entry::read(path.to_owned()) { self.nav.entries.push(entry); self.apply_current_manual_order(); }
+            }
+        }
     }
 
     /// 删除收藏夹里的一个画布条目：把 `.cubby-canvas` 移进应用回收站（回收站里能还原，
@@ -16215,7 +17065,7 @@ impl Root {
                 }
                 cx.notify();
             }
-            None => self.board_prompt_open(BoardPrompt::Save, cx),
+            None => {self.persist_board(cx);cx.notify();},
         }
     }
 
@@ -16299,6 +17149,7 @@ impl Root {
         let mut handled = true;
         if m.control {
             match key {
+                "v" if !m.alt => self.paste_board(cx),
                 "s" if m.shift => self.board_save_as(cx),
                 "s" => self.board_save(cx),
                 "e" => self.board_prompt_open(BoardPrompt::Export, cx),
@@ -16337,8 +17188,7 @@ impl Root {
                 _ => handled = false,
             }
         }
-        if handled { cx.stop_propagation(); }
-        cx.notify();
+        if handled { cx.stop_propagation(); w.refresh(); }
     }
 
     /// 以画布中心为锚点缩放（快捷键 +/- 用）。
@@ -18120,22 +18970,22 @@ impl Root {
                 })))
             .child(slot("mark-topic","board-map","思维导图").on_click(cx.listener(|s,_,_,cx|s.board_tool(Tool::Topic,cx))))
             .child(div().w(px(18.)).h(px(1.)).my(px(2.)).bg(rgb(pal.line)))
-            .child(slot("board-fit", Self::CANVAS_FIT_ICON, "适应窗口（F）").on_click(cx.listener(|s, _, _, cx| {
+            .child(slot("board-fit", Self::CANVAS_FIT_ICON, "适应窗口（F）").on_click(cx.listener(|s, _, window, _| {
                 let aspects: HashMap<PathBuf, f32> =
                     s.canvas.board.items.iter().map(|i| (i.path.clone(), s.canvas_aspect(&i.path))).collect();
                 let (vw, vh) = s.canvas.canvas_view_size;
                 s.canvas.board.fit((vw, vh), &aspects, 40.);
-                cx.notify();
+                window.refresh();
             })))
-            .child(slot("board-reset", "refresh", "回到 100%（Ctrl+0）").on_click(cx.listener(|s, _, _, cx| {
+            .child(slot("board-reset", "refresh", "回到 100%（Ctrl+0）").on_click(cx.listener(|s, _, window, _| {
                 s.canvas.board.reset_view();
                 s.canvas.board.pan_x = 0.;
                 s.canvas.board.pan_y = 0.;
-                cx.notify();
+                window.refresh();
             })))
-            .child(slot("board-arrange", "layout-grid", "自动整理排布（A）").on_click(cx.listener(|s, _, _, cx| {
+            .child(slot("board-arrange", "layout-grid", "自动整理排布（A）").on_click(cx.listener(|s, _, window, _| {
                 s.board_arrange(canvas::ArrangeKind::SeamlessH);
-                cx.notify();
+                window.refresh();
             })))
             .child(div().w(px(18.)).h(px(1.)).my(px(2.)).bg(rgb(pal.line)))
             .child(slot("board-save", "import", "保存画布（Ctrl+S）").on_click(cx.listener(|s, _, _, cx| s.board_save(cx))))
@@ -18381,17 +19231,20 @@ impl Root {
         self.save_canvas(target);
     }
 
-    fn canvas_export(&mut self, target: CanvasTarget, dest: PathBuf, cx: &mut Context<Self>) {
-        let doc = self.canvas_doc(target);
+    fn canvas_export(&mut self, kind:BoardPrompt, dest: PathBuf, cx: &mut Context<Self>) {
+        let mut doc = self.canvas.board.clone();
+        let selection=kind!=BoardPrompt::Export;
+        if selection {
+            doc.retain_selection(&self.canvas.editor.cards,&self.canvas.editor.marks,kind==BoardPrompt::Branch);
+        }
         if doc.count() == 0 { return; }
         let aspects = self.canvas_aspects(&doc);
-        let names = doc.names;
         let pieces: Vec<canvas::ExportPiece> = doc
             .items
             .iter()
             .map(|item| {
                 let aspect = aspects.get(&item.path).copied().unwrap_or(1.0);
-                let (x, y, w, h) = item.rect(aspect, names);
+                let (x, y, w, h) = item.rect(aspect, false);
                 canvas::ExportPiece {
                     path: item.path.clone(),
                     x, y, w, h,
@@ -18401,8 +19254,11 @@ impl Root {
                 }
             })
             .collect();
-        match canvas::export_png(&pieces, &doc.marks, &dest) {
+        let result=if selection {canvas::compose_png(&pieces,&doc.marks,&dest,true)}
+            else {canvas::export_png(&pieces,&doc.marks,&dest)};
+        match result {
             Ok((w, h)) => {
+                if let Some(parent)=dest.parent() {self.refresh_after_fs_change(parent,cx);}
                 self.status = format!("画布已导出：{}（{w}×{h}）", dest.display());
                 self.status_bad = false;
             }
@@ -18411,13 +19267,32 @@ impl Root {
         cx.notify();
     }
 
+    fn board_right_mark(&mut self,e:&MouseDownEvent) -> bool {
+        let doc=&self.canvas.board;
+        let pos=canvas::world_at(e.position.x.into(),e.position.y.into(),self.canvas.board_origin.get(),doc.zoom,(doc.pan_x,doc.pan_y));
+        let Some(mark)=doc.marks.iter().rev().find(|m|m.hit(pos,doc.zoom.clamp(0.08,4.))) else {return false};
+        if !self.canvas.editor.marks.contains(&mark.id) {
+            self.canvas.editor.clear_selection();
+            self.canvas.editor.marks.insert(mark.id);
+        }
+        self.canvas.canvas_drag=None;
+        self.canvas.canvas_press=None;
+        self.canvas.canvas_menu=Some((CanvasTarget::Board,None,e.position));
+        true
+    }
+
     /// 画布的右键菜单（卡片 / 空白）。
     fn canvas_menu_layer(&mut self, target: CanvasTarget, path: Option<PathBuf>, at: Point<Pixels>, cx: &mut Context<Self>) -> Div {
         let pal = self.pal();
         // 菜单条目数决定高度：28 + 1 的条目、7 高的分隔线（4 条）、10 的内边距。
-        let items = if path.is_some() { 20 } else { 10 } + if target == CanvasTarget::Board { 1 } else { 0 };
+        let editor=&self.canvas.editor;
+        let selected=editor.cards.len()+editor.marks.len();
+        let can_export=target==CanvasTarget::Board && selected>0;
+        let branch=can_export && selected==1 && self.canvas.board.branch_ids(&editor.marks).len()>1;
+        let items = (if path.is_some() { 20 } else { 10 }) + usize::from(target==CanvasTarget::Board)
+            + usize::from(can_export) + usize::from(branch);
         let est_h = items as f32 * 29. + 4. * 7. + 10.;
-        let (ox, oy) = self.canvas.canvas_origin.get();
+        let (ox, oy) = self.canvas_origin_of(target);
         let (vw, vh) = self.canvas.canvas_view_size;
         // 主窗用自身客户区（菜单坐标就是窗口坐标）；悬浮窗用画布层的右下角。
         let viewport = if target == CanvasTarget::Board {
@@ -18425,7 +19300,20 @@ impl Root {
         } else {
             (self.grid_state.client_width, self.grid_state.client_height)
         };
-        let mut menu = self.menu_frame_fit(at, 206., est_h, viewport);
+        let mut menu = self.menu_frame_fit(at, 224., est_h, viewport);
+        if can_export {
+            let label=if selected>1 {"合并所选为 PNG…"}else{"导出所选 PNG…"};
+            menu=menu.child(self.menu_item("cv-selection","image",label,false).on_click(cx.listener(|s,_,_,cx|{
+                s.canvas.canvas_menu=None;
+                s.board_prompt_open(BoardPrompt::Selection,cx);
+            })));
+            if branch {
+                menu=menu.child(self.menu_item("cv-branch","image","导出整条分支 PNG…",false).on_click(cx.listener(|s,_,_,cx|{
+                    s.canvas.canvas_menu=None;
+                    s.board_prompt_open(BoardPrompt::Branch,cx);
+                })));
+            }
+        }
         if let Some(path) = path {
             let preview = path.clone();
             menu = menu.child(self.menu_item("cv-preview", "eye", "预览", false).on_click(cx.listener(move |s, _, _, cx| {
@@ -18457,22 +19345,22 @@ impl Root {
                     s.canvas.canvas_menu = None;
                     cx.notify();
                 })))
-                .child(self.menu_item("cv-rot-left", "arrow-left", "向左旋转 90°", false).on_click(cx.listener(move |s, _, _, cx| {
+                .child(self.menu_item("cv-rot-left", "rotate-ccw", "向左旋转 90°", false).on_click(cx.listener(move |s, _, _, cx| {
                     s.canvas_rotate_selected(target, -90.);
                     s.canvas.canvas_menu = None;
                     cx.notify();
                 })))
-                .child(self.menu_item("cv-rot-right", "arrow-right", "向右旋转 90°", false).on_click(cx.listener(move |s, _, _, cx| {
+                .child(self.menu_item("cv-rot-right", "rotate-cw", "向右旋转 90°", false).on_click(cx.listener(move |s, _, _, cx| {
                     s.canvas_rotate_selected(target, 90.);
                     s.canvas.canvas_menu = None;
                     cx.notify();
                 })))
-                .child(self.menu_item("cv-flip-h", "columns", "水平镜像", false).on_click(cx.listener(move |s, _, _, cx| {
+                .child(self.menu_item("cv-flip-h", "flip-h", "水平镜像", false).on_click(cx.listener(move |s, _, _, cx| {
                     s.canvas_flip_selected(target, true);
                     s.canvas.canvas_menu = None;
                     cx.notify();
                 })))
-                .child(self.menu_item("cv-flip-v", "rows", "垂直镜像", false).on_click(cx.listener(move |s, _, _, cx| {
+                .child(self.menu_item("cv-flip-v", "flip-v", "垂直镜像", false).on_click(cx.listener(move |s, _, _, cx| {
                     s.canvas_flip_selected(target, false);
                     s.canvas.canvas_menu = None;
                     cx.notify();
@@ -18517,7 +19405,7 @@ impl Root {
                 s.canvas.canvas_menu = None;
                 cx.notify();
             })))
-            .child(self.menu_item("cv-names", "text", "显示文件名", false).on_click(cx.listener(move |s, _, _, cx| {
+            .child(self.menu_item("cv-names", "type", "显示文件名", false).on_click(cx.listener(move |s, _, _, cx| {
                 let mut doc = s.canvas_doc(target);
                 doc.names = !doc.names;
                 s.set_canvas_doc(target, doc);
@@ -18534,7 +19422,7 @@ impl Root {
                 })));
         }
         menu = menu
-            .child(self.menu_item("cv-export", "image", "导出 PNG…", false).on_click(cx.listener(|s, _, _, cx| {
+            .child(self.menu_item("cv-export", "image", "导出整张画布 PNG…", false).on_click(cx.listener(|s, _, _, cx| {
                 s.canvas.canvas_menu = None;
                 s.board_export(cx);
             })))
@@ -19431,41 +20319,27 @@ impl Root {
             ("tree-delete", "trash", "删除", "Delete", true),
         ] {
             let p = path.clone();
-            let enabled = id != "tree-paste" || self.clipboard.is_some();
+            let enabled = id != "tree-paste" || (self.clipboard.is_some() && self.clipboard_sequence==clipboard_import::sequence()) || clipboard_import::available();
             let mut item = self.menu_item_key(id, icon_name, label, hint, danger);
             if !enabled {
                 item = item.opacity(0.42);
             }
             item = match id {
                 "tree-cut" => item.on_click(cx.listener(move |s, _, _, cx| {
+                    s.clipboard_sequence=clipboard_import::sequence();
                     s.clipboard = Some((vec![p.clone()], true));
                     s.menu.tree_menu = None;
                     cx.notify();
                 })),
                 "tree-copy" => item.on_click(cx.listener(move |s, _, _, cx| {
+                    s.clipboard_sequence=clipboard_import::sequence();
                     s.clipboard = Some((vec![p.clone()], false));
                     s.menu.tree_menu = None;
                     cx.notify();
                 })),
                 "tree-paste" => item.on_click(cx.listener(move |s, _, _, cx| {
                     s.menu.tree_menu = None;
-                    if let Some((paths, cut)) = s.clipboard.clone() {
-                        let target = p.clone();
-                        // 同名同样问一句覆盖 / 附加，别只剩「目标已存在」。
-                        if !file_ops::name_conflicts(&paths, &target).is_empty() {
-                            s.status = "有同名文件：选覆盖还是附加".into();
-                            s.status_bad = false;
-                            s.menu.drop_conflict = Some((paths, target, cut));
-                            cx.notify();
-                        } else {
-                            s.start_job(file_ops::Job::Transfer {
-                                paths,
-                                target,
-                                cut,
-                                conflict: file_ops::Conflict::Fail,
-                            }, cx);
-                        }
-                    }
+                    s.paste_into(Some(p.clone()),cx);
                 })),
                 "tree-rename" => item.on_click(cx.listener(move |s, _, w, cx| {
                     s.menu.tree_menu = None;
@@ -19562,6 +20436,203 @@ fn ellipsis_middle(text: &str, max: usize) -> String {
     out.push('…');
     out.extend(&chars[chars.len() - tail..]);
     out
+}
+
+/// 多选时所有选中项所在的公共父目录（跨盘或完全不同目录层级时给最高公共前缀，没有则 None）。
+fn common_parent_dir(paths: &[PathBuf]) -> Option<PathBuf> {
+    let mut iter = paths.iter().map(|p| p.parent().unwrap_or(p.as_path()));
+    let first: Vec<_> = iter.next()?.components().collect();
+    let mut keep = first.len();
+    for p in iter {
+        let comps: Vec<_> = p.components().collect();
+        let mut i = 0;
+        while i < keep.min(comps.len()) && first[i] == comps[i] {
+            i += 1;
+        }
+        keep = i;
+        if keep == 0 {
+            return None;
+        }
+    }
+    let mut out = PathBuf::new();
+    for c in &first[..keep] {
+        out.push(c.as_os_str());
+    }
+    Some(out)
+}
+
+fn common_map_string(map: &std::collections::HashMap<PathBuf, String>, paths: &[PathBuf]) -> String {
+    let first = paths.first().and_then(|p| map.get(p)).cloned().unwrap_or_default();
+    let all_same = paths.iter().all(|p| map.get(p).map(String::as_str).unwrap_or("") == first.as_str());
+    if all_same { first } else { String::new() }
+}
+
+/// 多选详情栏里汇总出来的字段（与单个详情互斥显示，不再拿其中一个冒充全部）。
+struct MultiSummary {
+    kind_text: String,
+    format_text: Option<String>,
+    total_size: Option<u64>,
+    dims_text: Option<String>,
+    modified_range: Option<(u64, u64)>,
+    common_tags: Vec<String>,
+    partial_tags: Vec<(String, usize)>,
+    common_rating: Option<u8>,
+}
+
+fn summarize_selection(
+    paths: &[PathBuf],
+    items: &[Option<Entry>],
+    dims: &std::collections::HashMap<PathBuf, (u32, u32)>,
+    tags_map: &std::collections::HashMap<PathBuf, Vec<String>>,
+    ratings_map: &std::collections::HashMap<PathBuf, u8>,
+) -> MultiSummary {
+    let present: Vec<&Entry> = items.iter().flatten().collect();
+    let all_dirs = !present.is_empty() && present.iter().all(|e| e.dir);
+    // 类型：全部一致显示原类型，否则「混合类型」
+    let kind_of = |e: &Entry| if e.is_sequence() { "图片序列".to_string() } else { backend::kind_label(e).to_string() };
+    let kind_text = if all_dirs {
+        "文件夹".to_string()
+    } else if let Some(first) = present.first() {
+        let k = kind_of(first);
+        if present.iter().all(|e| kind_of(e) == k) { k } else { "混合类型".to_string() }
+    } else {
+        "文件".to_string()
+    };
+
+    let format_text = if all_dirs || present.is_empty() {
+        None
+    } else {
+        let mut formats: Vec<String> = Vec::new();
+        for e in &present {
+            if !e.dir {
+                let f = backend::format_badge(&e.name);
+                if !f.is_empty() && !formats.contains(&f) {
+                    formats.push(f);
+                }
+            }
+        }
+        if formats.is_empty() {
+            None
+        } else if formats.len() == 1 {
+            Some(formats[0].clone())
+        } else {
+            let head = formats.iter().take(3).cloned().collect::<Vec<_>>().join("、");
+            Some(if formats.len() > 3 { format!("{head} 等 {} 种", formats.len()) } else { head })
+        }
+    };
+
+    let total_size = if all_dirs { None } else { Some(present.iter().filter(|e| !e.dir).map(|e| e.size).sum()) };
+
+    let mut resolved_dims: Vec<(u32, u32)> = Vec::new();
+    for (p, item) in paths.iter().zip(items.iter()) {
+        let hit = item.as_ref().and_then(|e| {
+            dims.get(e.thumb_path()).or_else(|| dims.get(&e.path)).copied()
+        }).or_else(|| dims.get(p).copied());
+        if let Some(d) = hit.filter(|(w, h)| *w > 0 && *h > 0) {
+            resolved_dims.push(d);
+        }
+    }
+    let dims_text = if resolved_dims.is_empty() {
+        None
+    } else if resolved_dims.iter().all(|d| *d == resolved_dims[0]) {
+        Some(format!("{} × {}", resolved_dims[0].0, resolved_dims[0].1))
+    } else {
+        Some("多种尺寸".to_string())
+    };
+
+    let mods: Vec<u64> = present.iter().map(|e| e.modified).filter(|m| *m > 0).collect();
+    let modified_range = match (mods.iter().min(), mods.iter().max()) {
+        (Some(min), Some(max)) => Some((*min, *max)),
+        _ => None,
+    };
+
+    // 标签：全部拥有的放前面（实色 chip），部分拥有的带人数标记。
+    let mut tag_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for p in paths {
+        for t in tags_map.get(p).cloned().unwrap_or_default() {
+            *tag_counts.entry(t).or_insert(0) += 1;
+        }
+    }
+    let mut common_tags = Vec::new();
+    let mut partial_tags = Vec::new();
+    for (t, c) in tag_counts {
+        if c >= paths.len() {
+            common_tags.push(t);
+        } else if c > 0 {
+            partial_tags.push((t, c));
+        }
+    }
+
+    let common_rating = match paths.first() {
+        Some(first) => {
+            let r = ratings_map.get(first).copied().unwrap_or(0);
+            if paths.iter().all(|p| ratings_map.get(p).copied().unwrap_or(0) == r) { Some(r) } else { None }
+        }
+        None => None,
+    };
+
+    MultiSummary { kind_text, format_text, total_size, dims_text, modified_range, common_tags, partial_tags, common_rating }
+}
+
+#[cfg(test)]
+mod multi_detail_summary_tests {
+    use super::*;
+
+    fn entry(path: &str, dir: bool, size: u64, modified: u64) -> Entry {
+        let p = PathBuf::from(path);
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        Entry { path: p, name, dir, size, modified, kind: serpent_core::MediaKind::Other, sequence: None }
+    }
+
+    #[::core::prelude::v1::test]
+    fn common_parent_dir_handles_same_folder_nested_and_mixed() {
+        let p = |s: &str| PathBuf::from(s);
+        let a = vec![p(r"E:\work\sub\a.mp4"), p(r"E:\work\sub\b.mp4")];
+        assert_eq!(common_parent_dir(&a), Some(PathBuf::from(r"E:\work\sub")));
+        let b = vec![p(r"E:\work\sub\a.mp4"), p(r"E:\work\other\b.mp4")];
+        assert_eq!(common_parent_dir(&b), Some(PathBuf::from(r"E:\work")));
+        assert!(common_parent_dir(&[]).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn summary_aggregates_total_size_formats_tags_and_rating() {
+        let p1 = PathBuf::from(r"E:\d\a.mp4");
+        let p2 = PathBuf::from(r"E:\d\b.mp4");
+        let p3 = PathBuf::from(r"E:\d\c.jpg");
+        let paths = vec![p1.clone(), p2.clone(), p3.clone()];
+        let e1 = entry(r"E:\d\a.mp4", false, 100, 1000);
+        let mut e3 = entry(r"E:\d\c.jpg", false, 300, 3000);
+        e3.kind = serpent_core::MediaKind::Image;
+        let items = vec![Some(e1.clone()), Some(entry(r"E:\d\b.mp4", false, 200, 2000)), Some(e3)];
+        let mut dims = std::collections::HashMap::new();
+        dims.insert(p1.clone(), (1280, 720));
+        dims.insert(p2.clone(), (1280, 720));
+        dims.insert(p3.clone(), (1920, 1080));
+        let mut tags = std::collections::HashMap::new();
+        tags.insert(p1.clone(), vec!["素材".to_string(), "红".to_string()]);
+        tags.insert(p2.clone(), vec!["素材".to_string()]);
+        tags.insert(p3.clone(), vec!["素材".to_string()]);
+        let mut ratings = std::collections::HashMap::new();
+        ratings.insert(p1.clone(), 4);
+        ratings.insert(p2.clone(), 4);
+
+        let s = summarize_selection(&paths, &items, &dims, &tags, &ratings);
+        assert_eq!(s.kind_text, "混合类型");
+        assert_eq!(s.format_text.as_deref(), Some("MP4、JPG"));
+        assert_eq!(s.total_size, Some(600));
+        assert_eq!(s.dims_text.as_deref(), Some("多种尺寸"));
+        assert_eq!(s.modified_range, Some((1000, 3000)));
+        assert_eq!(s.common_tags, vec!["素材".to_string()]);
+        assert_eq!(s.partial_tags, vec![("红".to_string(), 1)]);
+        assert_eq!(s.common_rating, None); // p3 未评分 = 0，和 4 不一致
+
+        // 同类型 + 同尺寸 + 同评分
+        let same_items = vec![Some(e1), Some(entry(r"E:\d\b.mp4", false, 200, 2000))];
+        let same_dims = std::collections::HashMap::from([(p1.clone(), (1280, 720)), (p2.clone(), (1280, 720))]);
+        let s2 = summarize_selection(&paths[..2], &same_items, &same_dims, &tags, &ratings);
+        assert_eq!(s2.dims_text.as_deref(), Some("1280 × 720"));
+        assert_eq!(s2.common_rating, Some(4));
+    }
 }
 
 /// 分栏时左边那格的宽度（中间区总宽 × 比例，带上下限夹取）。
@@ -19693,6 +20764,42 @@ impl Root {
             .items_center()
             .justify_between()
             .child(div().text_size(px(12.5)).child(tr(label).to_owned()))
+    }
+
+    /// 设置页「标题 + 说明 + 右侧开关」行（开关用主题强调色，和欢迎页 / 角标开关联动）。
+    fn settings_switch_row<F>(&self, id: &'static str, label: &str, desc: &str, on: bool, set: F, cx: &mut Context<Self>) -> Stateful<Div>
+    where
+        F: Fn(&mut Self, bool) + 'static,
+    {
+        let pal = self.pal();
+        div()
+            .id(id)
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(14.))
+            .py(px(6.))
+            .cursor_pointer()
+            .on_click(cx.listener(move |s, _, _, cx| {
+                set(s, !on);
+                s.persist(cx);
+            }))
+            .child(
+                div().flex_1().min_w_0().flex().flex_col().gap(px(3.))
+                    .child(div().text_size(px(12.5)).text_color(rgb(pal.text)).child(tr(label).to_owned()))
+                    .child(div().text_size(px(11.0)).text_color(rgb(pal.weak)).child(tr(desc).to_owned())),
+            )
+            .child(
+                div().w(px(32.)).h(px(18.)).flex_shrink_0().rounded(px(9.))
+                    .bg(rgb(if on { pal.accent } else { pal.widget }))
+                    .border_1().border_color(rgb(if on { pal.accent } else { pal.line }))
+                    .flex().items_center()
+                    .when(on, |d| d.justify_end())
+                    .when(!on, |d| d.justify_start())
+                    .p(px(2.))
+                    .child(div().size(px(12.)).rounded(px(6.)).bg(rgb(if on { 0xffffff } else { pal.weak }))),
+            )
     }
 
     fn theme_tile(&mut self, dark: bool, current: bool, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -20013,6 +21120,38 @@ impl Root {
                 content = content.child(block);
             }
             SettingsPage::Startup => {
+                let welcome_on = self.store.settings.show_welcome;
+                let tray_on = self.store.settings.tray_icon;
+                content = content.child(
+                    self.settings_block("欢迎界面与系统托盘")
+                        .child(self.settings_switch_row(
+                            "set-welcome-switch",
+                            "启动时显示欢迎界面",
+                            "打开软件时展示欢迎页与插件引导（欢迎页左下角也可勾选不再显示）",
+                            welcome_on,
+                            |s, v| s.store.settings.show_welcome = v,
+                            cx,
+                        ))
+                        .child(
+                            self.settings_row("预览欢迎界面").child(
+                                self.button("set-welcome-open-now", "立即打开欢迎界面").on_click(cx.listener(|s, _, w, cx| {
+                                    s.menu.settings_page = None;
+                                    s.welcome_open = true;
+                                    s.welcome_hint = None;
+                                    w.focus(&s.focus);
+                                    cx.notify();
+                                })),
+                            ),
+                        )
+                        .child(self.settings_switch_row(
+                            "set-tray-icon-switch",
+                            "系统托盘图标（关闭后常驻后台）",
+                            "在桌面右下角任务栏通知区显示 Cubby 图标（默认开启）。开启时点右上角 ✕ 只把窗口收进托盘继续运行，右键托盘图标可彻底退出；关闭后点 ✕ 直接退出软件",
+                            tray_on,
+                            |s, v| { s.store.settings.tray_icon = v; s.sync_tray_icon(); },
+                            cx,
+                        )),
+                );
                 let mut block = self.settings_block("启动时打开的目录");
                 if self.store.settings.roots.is_empty() {
                     block = block.child(div().text_size(px(12.0)).text_color(rgb(pal.weak)).child(tr("未添加目录，启动时打开上次的路径。")));
@@ -20370,26 +21509,210 @@ impl Root {
 }
 
 // ------------------------------------------------------------------ 品牌菜单 / 外观 / 导入 / 查重
+const BRAND_MENU_W: f32 = 214.;
+
+/// 「从其他软件导入」二级卡片的左上角坐标：首项与一级「从其他软件导入」行对齐，越界时翻向另一侧。
+fn brand_import_card_pos(viewport_w: f32, viewport_h: f32) -> (f32, f32) {
+    let card_w = 236.0;
+    let card_h = 102.0;
+    // brand_menu_panel：top = TITLE_H + 4、padding 5、gap 1；brand-import 前面是
+    // 「偏好设置 28 + gap 1 + 打开数据目录 28 + gap 1 + 分隔线外高 7 + gap 1」，再减卡片自身 padding 5。
+    let item_top = (TITLE_H + 4.0) + 5.0 + 28.0 + 1.0 + 28.0 + 1.0 + 7.0 + 1.0;
+    let desired_y = item_top - 5.0;
+    let right_x = SIDE_PAD_L + BRAND_MENU_W + 4.0;
+    let x = if right_x + card_w <= viewport_w - 4.0 {
+        right_x
+    } else {
+        (viewport_w - card_w - 4.0).max(4.0)
+    };
+    let y = desired_y.clamp(4.0, (viewport_h - card_h - 4.0).max(4.0));
+    (x, y)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImportKind {
     Eagle,
     Billfish,
 }
 
+#[derive(Default, Clone, Debug)]
+struct ImportedMeta {
+    tags: Vec<String>,
+    rating: u8,
+    note: String,
+    source: String,
+}
+
+#[derive(Default)]
 struct ImportReport {
-    copied: Vec<(PathBuf, Vec<String>)>,
+    copied: Vec<(PathBuf, ImportedMeta)>,
     failed: usize,
     error: Option<String>,
+    target: Option<PathBuf>,
+}
+
+enum ImportEvent {
+    Done(ImportReport),
+    /// 来源已经选好，请用户在界面里选择目标文件夹（或子文件夹）。
+    PickTarget(PendingImport),
+}
+
+#[derive(Clone)]
+enum PendingImport {
+    Library { kind: ImportKind, root: PathBuf },
+    Packs { packs: Vec<PathBuf> },
+}
+
+/// 导入目标文件夹选择弹窗：样式与模型预览 `TextureDialog` 一致，但网格只列子文件夹。
+struct ImportTargetDialog {
+    source: PendingImport,
+    /// 当前正在浏览的目录（网格显示它的子文件夹）。
+    dir: PathBuf,
+    /// 当前选定的导入目标目录（默认等于 `dir`，单击子文件夹卡片可改选）。
+    selected: PathBuf,
+    items: Vec<PathBuf>,
+    rx: Option<mpsc::Receiver<Result<Vec<PathBuf>, String>>>,
+    error: Option<String>,
+    page: usize,
+    map_offset: Point<Pixels>,
+    map_grab: Option<Point<Pixels>>,
+    map_area: Rc<Cell<Size<Pixels>>>,
+}
+
+fn normalize_import_start_dir(start: PathBuf) -> PathBuf {
+    if start.is_dir() {
+        return start;
+    }
+    if let Some(parent) = start.parent().filter(|p| p.is_dir()) {
+        return parent.to_path_buf();
+    }
+    PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" })
+}
+
+/// 只取目录下的子文件夹（文件一律不列、不可选）。
+fn scan_subfolders(path: &std::path::Path) -> Result<Vec<PathBuf>, String> {
+    backend::read_dir(path)
+        .map(|entries| entries.into_iter().filter(|e| e.dir).map(|e| e.path).collect())
+        .map_err(|e| e.to_string())
+}
+
+impl ImportTargetDialog {
+    const PAGE_SIZE: usize = 24;
+
+    fn open(source: PendingImport, start: PathBuf) -> Self {
+        let start = normalize_import_start_dir(start);
+        let mut dialog = Self {
+            source,
+            dir: start.clone(),
+            selected: start.clone(),
+            items: Vec::new(),
+            rx: None,
+            error: None,
+            page: 0,
+            map_offset: point(px(0.), px(0.)),
+            map_grab: None,
+            map_area: Rc::new(Cell::new(Size { width: px(0.), height: px(0.) })),
+        };
+        dialog.browse(start);
+        dialog
+    }
+
+    /// 切换到某个目录浏览，并把该目录设为默认目标位置。
+    fn browse(&mut self, dir: PathBuf) {
+        let dir = normalize_import_start_dir(dir);
+        let (tx, rx) = mpsc::channel();
+        let path = dir.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(scan_subfolders(&path));
+        });
+        self.dir = dir.clone();
+        self.selected = dir;
+        self.rx = Some(rx);
+        self.error = None;
+        self.items.clear();
+        self.page = 0;
+    }
+
+    /// 单击子文件夹卡片：只改选目标文件夹，停留在当前目录继续浏览。
+    fn select_folder(&mut self, path: PathBuf) {
+        self.selected = path;
+    }
+
+    fn total_pages(&self) -> usize {
+        self.items.len().div_ceil(Self::PAGE_SIZE).max(1)
+    }
+
+    fn page_items(&self) -> Vec<PathBuf> {
+        let page = self.page.min(self.total_pages() - 1);
+        self.items
+            .iter()
+            .skip(page * Self::PAGE_SIZE)
+            .take(Self::PAGE_SIZE)
+            .cloned()
+            .collect()
+    }
+}
+
+fn run_pending_import(source: PendingImport, target: &std::path::Path) -> ImportReport {
+    match source {
+        PendingImport::Library { kind, root } => import_library(kind, &root, target),
+        PendingImport::Packs { packs } => import_eaglepacks(&packs, target),
+    }
+}
+
+/// 在工作线程里初始化 STA COM（shell 文件选择框要求 STA）；离开作用域按配对规则 `CoUninitialize`。
+struct ComInitGuard(bool);
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[cfg(windows)]
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+fn init_com_sta() -> ComInitGuard {
+    #[cfg(windows)]
+    unsafe {
+        let hr = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+        return ComInitGuard(hr.0 >= 0);
+    }
+    #[cfg(not(windows))]
+    ComInitGuard(false)
+}
+
+/// 目标目录里不覆盖已有文件的目标路径（重名时 `1-名字` 递增）。
+fn unique_import_dest(dir: &std::path::Path, name: &str) -> PathBuf {
+    let mut dest = dir.join(name);
+    let mut suffix = 1;
+    while dest.exists() {
+        dest = dir.join(format!("{suffix}-{name}"));
+        suffix += 1;
+    }
+    dest
 }
 
 fn import_library(kind: ImportKind, root: &std::path::Path, target: &std::path::Path) -> ImportReport {
-    let mut report = ImportReport { copied: vec![], failed: 0, error: None };
-    let items: Vec<(PathBuf, String, Vec<String>)> = match kind {
+    let mut report = ImportReport { target: Some(target.to_path_buf()), ..ImportReport::default() };
+    let items: Vec<(PathBuf, String, ImportedMeta)> = match kind {
         ImportKind::Eagle => match serpent_import::eagle::read(root) {
             Ok(library) => library
                 .items
                 .into_iter()
-                .map(|item| (item.source_path, item.file_name, item.tags))
+                .map(|item| {
+                    let meta = ImportedMeta {
+                        tags: item.tags,
+                        rating: item.rating,
+                        note: item.description.unwrap_or_default(),
+                        source: item.source_url.unwrap_or_default(),
+                    };
+                    (item.source_path, item.file_name, meta)
+                })
                 .collect(),
             Err(e) => {
                 report.error = Some(e.to_string());
@@ -20406,8 +21729,16 @@ fn import_library(kind: ImportKind, root: &std::path::Path, target: &std::path::
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let tags = item.metadata.map(|m| m.tags).unwrap_or_default();
-                    (item.source_path, name, tags)
+                    let meta = match item.metadata {
+                        Some(m) => ImportedMeta {
+                            tags: m.tags,
+                            rating: m.rating,
+                            note: m.description.unwrap_or_default(),
+                            source: m.source_url.unwrap_or_default(),
+                        },
+                        None => ImportedMeta::default(),
+                    };
+                    (item.source_path, name, meta)
                 })
                 .collect(),
             Err(e) => {
@@ -20416,23 +21747,219 @@ fn import_library(kind: ImportKind, root: &std::path::Path, target: &std::path::
             }
         },
     };
-    for (source, name, tags) in items {
+    for (source, name, meta) in items {
         if name.is_empty() || !source.is_file() {
             report.failed += 1;
             continue;
         }
-        let mut dest = target.join(&name);
-        let mut suffix = 1;
-        while dest.exists() {
-            dest = target.join(format!("{suffix}-{name}"));
-            suffix += 1;
-        }
+        let dest = unique_import_dest(target, &name);
         match std::fs::copy(&source, &dest) {
-            Ok(_) => report.copied.push((dest, tags)),
+            Ok(_) => report.copied.push((dest, meta)),
             Err(_) => report.failed += 1,
         }
     }
     report
+}
+
+/// 文件夹名清洗成 Windows 可用的一段目录名；空名用 `fallback`。
+fn sanitize_folder_segment(name: &str, fallback: &str) -> String {
+    let mapped: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = mapped.trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return fallback.to_string();
+    }
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if reserved { format!("{cleaned}_") } else { cleaned }
+}
+
+/// 包里每个文件夹 ID 对应的**目标根目录下的相对目录**（含包根文件夹名，如 `Majesticons/solid`）。
+fn pack_relative_dirs(
+    folders: &[serpent_import::eagle::EagleFolder],
+    fallback_root: &str,
+) -> HashMap<String, PathBuf> {
+    let by_id: HashMap<&str, &serpent_import::eagle::EagleFolder> =
+        folders.iter().map(|f| (f.folder_id.as_str(), f)).collect();
+    let mut out = HashMap::with_capacity(folders.len());
+    for folder in folders {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut current = Some(folder.folder_id.as_str());
+        while let Some(id) = current {
+            if !seen.insert(id) { break; }
+            let Some(f) = by_id.get(id) else { break };
+            chain.push(f.name.as_str());
+            current = f.parent_folder_id.as_deref().filter(|parent| *parent != id);
+        }
+        chain.reverse();
+        let mut rel = PathBuf::new();
+        for (index, segment) in chain.iter().enumerate() {
+            let fallback = if index == 0 { fallback_root } else { "未命名" };
+            rel.push(sanitize_folder_segment(segment, fallback));
+        }
+        if rel.as_os_str().is_empty() {
+            rel.push(fallback_root);
+        }
+        out.insert(folder.folder_id.clone(), rel);
+    }
+    out
+}
+
+/// 导入单个 `.eaglepack`：解到系统临时目录 → 走 Eagle 读取器 → 按包内文件夹树复制进 `target`。
+/// `unpacked` 离开作用域会自动清掉临时解包目录，源 `.eaglepack` 只读不动。
+fn import_eaglepack(pack: &std::path::Path, target: &std::path::Path) -> ImportReport {
+    let mut report = ImportReport::default();
+    let scratch = std::env::temp_dir();
+    let unpacked = match serpent_import::eaglepack::unpack(pack, &scratch, |_, _, _| {}) {
+        Ok(u) => u,
+        Err(e) => {
+            report.error = Some(e.to_string());
+            return report;
+        }
+    };
+    let library = match serpent_import::eagle::read(&unpacked.root) {
+        Ok(l) => l,
+        Err(e) => {
+            report.error = Some(e.to_string());
+            return report;
+        }
+    };
+    let pack_stem = pack
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Eagle素材包".to_string());
+    let fallback_root = sanitize_folder_segment("", &pack_stem);
+    let dir_map = pack_relative_dirs(&library.folders, &fallback_root);
+    let default_rel: PathBuf = library
+        .folders
+        .iter()
+        .find(|f| f.parent_folder_id.is_none())
+        .and_then(|f| dir_map.get(&f.folder_id))
+        .or_else(|| library.folders.iter().find_map(|f| dir_map.get(&f.folder_id)))
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from(&fallback_root));
+
+    for item in &library.items {
+        if !item.source_path.is_file() {
+            report.failed += 1;
+            continue;
+        }
+        let rel = item
+            .folder_ids
+            .iter()
+            .find_map(|id| dir_map.get(id))
+            .unwrap_or(&default_rel);
+        let dest_dir = target.join(rel);
+        if std::fs::create_dir_all(&dest_dir).is_err() {
+            report.failed += 1;
+            continue;
+        }
+        let dest = unique_import_dest(&dest_dir, &item.file_name);
+        match std::fs::copy(&item.source_path, &dest) {
+            Ok(_) => report.copied.push((
+                dest,
+                ImportedMeta {
+                    tags: item.tags.clone(),
+                    rating: item.rating,
+                    note: item.description.clone().unwrap_or_default(),
+                    source: item.source_url.clone().unwrap_or_default(),
+                },
+            )),
+            Err(_) => report.failed += 1,
+        }
+    }
+    report
+}
+
+/// 批量导入多个 `.eaglepack`：单个包坏了不拖累其它包。
+fn import_eaglepacks(packs: &[PathBuf], target: &std::path::Path) -> ImportReport {
+    let mut report = ImportReport { target: Some(target.to_path_buf()), ..ImportReport::default() };
+    let mut errors = Vec::new();
+    for pack in packs {
+        if !serpent_import::eaglepack::looks_like_pack(pack) {
+            report.failed += 1;
+            errors.push(format!("不是 .eaglepack 素材包：{}", pack.display()));
+            continue;
+        }
+        let one = import_eaglepack(pack, target);
+        report.copied.extend(one.copied);
+        report.failed += one.failed;
+        if let Some(e) = one.error {
+            errors.push(e);
+        }
+    }
+    if report.copied.is_empty() && !errors.is_empty() {
+        report.error = Some(errors.join("；"));
+    }
+    report
+}
+
+/// Windows 原生文件选择框，过滤器只列 `.eaglepack`（GPUI 的 `prompt_for_paths` 不支持扩展名过滤）。
+/// `Ok(空 vec)` 表示用户点了取消；`Err` 时由调用方回退到 GPUI 选择框。
+#[cfg(windows)]
+fn prompt_eaglepack_files(owner: Option<isize>) -> Result<Vec<PathBuf>, String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+    use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+    use windows::Win32::UI::Shell::{
+        FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FileOpenDialog, IFileOpenDialog, SIGDN_FILESYSPATH,
+    };
+    use windows::core::PCWSTR;
+
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
+    let name_pack = wide("Eagle 素材包 (*.eaglepack)");
+    let spec_pack = wide("*.eaglepack");
+    let name_all = wide("所有文件 (*.*)");
+    let spec_all = wide("*.*");
+    let title = wide("导入 Eagle 素材包 (.eaglepack)");
+    let specs = [
+        COMDLG_FILTERSPEC { pszName: PCWSTR(name_pack.as_ptr()), pszSpec: PCWSTR(spec_pack.as_ptr()) },
+        COMDLG_FILTERSPEC { pszName: PCWSTR(name_all.as_ptr()), pszSpec: PCWSTR(spec_all.as_ptr()) },
+    ];
+
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL)
+            .map_err(|e| e.to_string())?;
+        let mut options = FOS_FILEMUSTEXIST | FOS_ALLOWMULTISELECT;
+        if let Ok(current) = dialog.GetOptions() { options |= current; }
+        dialog.SetOptions(options).map_err(|e| e.to_string())?;
+        dialog.SetFileTypes(&specs).map_err(|e| e.to_string())?;
+        dialog.SetTitle(PCWSTR(title.as_ptr())).map_err(|e| e.to_string())?;
+        let owner = owner.map(|h| HWND(h as *mut core::ffi::c_void));
+        if let Err(err) = dialog.Show(owner) {
+            // HRESULT_FROM_WIN32(ERROR_CANCELLED) = 0x800704C7：用户主动取消不算失败。
+            if (err.code().0 as u32) == 0x8007_04C7 {
+                return Ok(Vec::new());
+            }
+            return Err(err.to_string());
+        }
+        let results = dialog.GetResults().map_err(|e| e.to_string())?;
+        let count = results.GetCount().map_err(|e| e.to_string())?;
+        let mut paths = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let Ok(item) = results.GetItemAt(index) else { continue };
+            let Ok(raw) = item.GetDisplayName(SIGDN_FILESYSPATH) else { continue };
+            let text = raw.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(raw.0 as *const core::ffi::c_void));
+            if !text.is_empty() {
+                paths.push(PathBuf::from(text));
+            }
+        }
+        Ok(paths)
+    }
 }
 
 /// 查重：先按大小分组，再对大文件按内容哈希确认。只读，不删任何东西。
@@ -20483,7 +22010,7 @@ impl Root {
             .absolute()
             .left(px(SIDE_PAD_L))
             .top(px(TITLE_H + 4.))
-            .w(px(214.))
+            .w(px(BRAND_MENU_W))
             .p(px(5.))
             .flex()
             .flex_col()
@@ -20505,14 +22032,26 @@ impl Root {
                 s.menu.brand_menu = false;
             })))
             .child(div().h(px(1.)).w_full().bg(rgb(pal.line)).my(px(3.)))
-            .child(self.menu_item("brand-eagle", "import", "从 Eagle 导入…", false).on_click(cx.listener(|s, _, _, cx| {
-                s.menu.brand_menu = false;
-                s.open_import(ImportKind::Eagle, cx);
-            })))
-            .child(self.menu_item("brand-billfish", "import", "从 Billfish 导入…", false).on_click(cx.listener(|s, _, _, cx| {
-                s.menu.brand_menu = false;
-                s.open_import(ImportKind::Billfish, cx);
-            })))
+            .child(
+                self.menu_item("brand-import", "import", "从其他软件导入", false)
+                    .when(self.menu.brand_import, |d| d.bg(rgb(pal.hover)))
+                    .on_hover(cx.listener(|s, on: &bool, _, cx| {
+                        if *on {
+                            s.menu.brand_import = true;
+                            s.menu.sub_close_at = None;
+                            cx.notify();
+                        } else {
+                            s.submenu_host_left(cx);
+                        }
+                    }))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.menu.brand_import = !s.menu.brand_import;
+                        s.menu.sub_close_at = None;
+                        cx.notify();
+                    }))
+                    .child(div().flex_1())
+                    .child(icon("chevron-right", 12.0, pal.weak)),
+            )
             .child(self.menu_item("brand-dupes", "files", "查找重复文件…", false).on_click(cx.listener(|s, _, _, cx| {
                 s.menu.brand_menu = false;
                 s.open_dupes(cx);
@@ -20525,6 +22064,52 @@ impl Root {
                 cx.notify();
             })))
             .child(self.menu_item("brand-quit", "x", "退出", true).on_click(cx.listener(|_, _, _, cx| cx.quit())))
+    }
+
+    /// 「从其他软件导入」二级卡片：Eagle 库目录、Eagle `.eaglepack` 素材包、Billfish 库目录。
+    fn brand_import_card(&mut self, viewport: Size<Pixels>, cx: &mut Context<Self>) -> Stateful<Div> {
+        let pal = self.pal();
+        let (x, y) = brand_import_card_pos(f32::from(viewport.width), f32::from(viewport.height));
+        div()
+            .id("brand-import-card")
+            .absolute()
+            .left(px(x))
+            .top(px(y))
+            .w(px(236.))
+            .p(px(5.))
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .bg(rgb(pal.card))
+            .border_1()
+            .border_color(rgb(pal.line))
+            .rounded(px(8.))
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_hover(cx.listener(|s, on: &bool, _, cx| {
+                if *on { s.submenu_card_enter(cx); } else { s.submenu_card_leave(cx); }
+            }))
+            .child(self.menu_item("brand-eagle", "import", "从 Eagle 导入…", false).on_click(cx.listener(|s, _, _, cx| {
+                s.menu.brand_menu = false;
+                s.menu.brand_import = false;
+                s.menu.sub_close_at = None;
+                s.open_import(ImportKind::Eagle, cx);
+            })))
+            .child(self.menu_item("brand-eaglepack", "archive", "导入 .eaglepack 素材包…", false).on_click(cx.listener(|s, _, window, cx| {
+                let owner = win::hwnd(window);
+                s.menu.brand_menu = false;
+                s.menu.brand_import = false;
+                s.menu.sub_close_at = None;
+                s.open_eaglepack_import(owner, cx);
+            })))
+            .child(self.menu_item("brand-billfish", "import", "从 Billfish 导入…", false).on_click(cx.listener(|s, _, _, cx| {
+                s.menu.brand_menu = false;
+                s.menu.brand_import = false;
+                s.menu.sub_close_at = None;
+                s.open_import(ImportKind::Billfish, cx);
+            })))
     }
 
     /// 「取色」：把窗口全藏起来，等用户在**屏幕任何地方**点一下（Esc 取消）。
@@ -20915,29 +22500,623 @@ impl Root {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = prompt.await {
                 if let Some(root) = paths.first().cloned() {
-                    let _ = this.update(cx, |s, cx| s.begin_import(kind, root, cx));
+                    let _ = this.update(cx, |s, cx| s.open_import_target_picker(PendingImport::Library { kind, root }, cx));
                 }
             }
         })
         .detach();
     }
 
-    fn begin_import(&mut self, kind: ImportKind, root: PathBuf, cx: &mut Context<Self>) {
+    fn open_import_target_picker(&mut self, source: PendingImport, cx: &mut Context<Self>) {
+        self.close_menus();
+        let start = self.nav.tabs[self.nav.active].path().to_owned();
+        self.import_target = Some(ImportTargetDialog::open(source, start));
+        cx.notify();
+    }
+
+    fn cancel_import_target(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.import_target = None;
+        w.focus(&self.focus);
+        self.status = "已取消导入".into();
+        self.status_bad = false;
+        cx.notify();
+    }
+
+    fn confirm_import_target(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.job.busy {
             self.status = "请等待当前文件任务完成".into();
             self.status_bad = true;
             cx.notify();
             return;
         }
-        let target = self.nav.tabs[self.nav.active].path().to_owned();
+        let Some(dlg) = self.import_target.take() else { return };
+        let target = dlg.selected.clone();
+        if !target.is_dir() {
+            self.import_target = Some(dlg);
+            self.status = format!("目标文件夹不存在：{}", target.display());
+            self.status_bad = true;
+            cx.notify();
+            return;
+        }
+        w.focus(&self.focus);
+        let source = dlg.source;
         let tx = self.scan.import_tx.clone();
-        self.status = format!("正在导入 {} …", root.display());
+        self.status = match &source {
+            PendingImport::Library { root, .. } => format!("正在导入 {} → {} …", root.display(), target.display()),
+            PendingImport::Packs { packs } if packs.len() == 1 => format!("正在导入 {} …", packs[0].display()),
+            PendingImport::Packs { packs } => format!("正在导入 {} 个 Eagle 素材包 …", packs.len()),
+        };
         self.status_bad = false;
         std::thread::spawn(move || {
-            let report = import_library(kind, &root, &target);
-            let _ = tx.send(report);
+            let report = run_pending_import(source, &target);
+            let _ = tx.send(ImportEvent::Done(report));
         });
         cx.notify();
+    }
+
+    fn close_welcome(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.welcome_open = false;
+        self.welcome_hint = None;
+        w.focus(&self.focus);
+        cx.notify();
+    }
+
+    /// 根据 `settings.tray_icon` 立即挂上或撤下系统托盘图标（设置开关实时调用）。
+    fn sync_tray_icon(&mut self) {
+        if self.store.settings.tray_icon {
+            if self.tray.is_none() {
+                self.tray = tray::TrayHandle::spawn();
+            }
+            if let Some(handle) = &self.tray {
+                handle.set_visible(true);
+            }
+        } else if let Some(handle) = self.tray.take() {
+            handle.shutdown();
+        }
+    }
+
+    /// 消费托盘线程发来的事件（挂在 `pump` 里，主窗口隐藏时 `pump` 仍每 16ms 跑一次）。
+    fn poll_tray(&mut self, cx: &mut Context<Self>) {
+        let events = self.tray.as_ref().map(|handle| handle.poll()).unwrap_or_default();
+        for event in events {
+            match event {
+                tray::TrayEvent::Show => self.show_main_from_tray(cx),
+                tray::TrayEvent::Settings => {
+                    self.show_main_from_tray(cx);
+                    self.menu.settings_page = Some(SettingsPage::Startup);
+                    cx.notify();
+                }
+                tray::TrayEvent::Quit => {
+                    self.tray_quit = true;
+                    if let Some(handle) = self.tray.take() {
+                        handle.shutdown();
+                    }
+                    self.close_side_popouts(cx);
+                    self.close_aux_windows(cx);
+                    self.store.save().ok();
+                    watchdog::mark_quitting();
+                    cx.defer(|cx| cx.quit());
+                }
+            }
+        }
+    }
+
+    fn show_main_from_tray(&mut self, cx: &mut Context<Self>) {
+        win::show_and_activate(self.main_hwnd);
+        cx.refresh_windows();
+        cx.notify();
+    }
+
+    /// 标题栏 ✕ 点击：托盘开启时收进托盘，否则直接退出进程。
+    fn request_close_main(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.should_close_main(w, cx) {
+            if let Some(handle) = self.tray.take() {
+                handle.shutdown();
+            }
+            watchdog::mark_quitting();
+            cx.defer(|cx| cx.quit());
+        }
+    }
+
+    /// 关闭请求统一裁决：返回 `true` 允许销毁主窗退出，`false` 已隐藏到系统托盘。
+    fn should_close_main(&mut self, w: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.tray_quit && self.store.settings.tray_icon {
+            let hwnd = win::hwnd(w).unwrap_or(self.main_hwnd);
+            self.main_hwnd = hwnd;
+            self.close_side_popouts(cx);
+            self.close_aux_windows(cx);
+            self.store.save().ok();
+            // 收进托盘时暂停视频/声音，避免后台还在外放；悬停预览一并清掉。
+            self.viewer.media.set_paused(true);
+            self.viewer.hover = None;
+            win::hide_to_tray(hwnd);
+            cx.notify();
+            return false;
+        }
+        self.close_side_popouts(cx);
+        self.close_aux_windows(cx);
+        self.store.save().ok();
+        true
+    }
+
+    /// 启动欢迎界面：渐变品牌横幅 + 功能亮点 + Edge 插件安装卡片 + 左下角「下次不再显示」勾选。
+    fn welcome_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let pal = self.pal();
+        let is_dark = self.store.settings.dark;
+        let dont_show = !self.store.settings.show_welcome;
+        let hint = self.welcome_hint.clone();
+
+        let (hero_top, hero_bot, hero_fg, hero_sub, chip_bg, chip_fg, chip_icon) = if is_dark {
+            (0x1d4279u32, 0x151d2cu32, 0xffffffu32, 0xc2d4f6u32, 0xffffff18u32, 0xe8f0ffu32, 0x9ec8ffu32)
+        } else {
+            (0xd8eaffu32, 0xf7fbffu32, 0x14233du32, 0x4b5f80u32, 0x1f6feb12u32, 0x21467f, 0x1f6feb)
+        };
+
+        // 迷你素材宫格图标：比通用图标更贴近 Cubby「素材管理」的气质。
+        let tile = |color: u32| div().w(px(15.)).h(px(15.)).rounded(px(4.)).bg(rgb(color));
+        let mosaic = div()
+            .w(px(56.)).h(px(56.)).flex_shrink_0().rounded(px(16.))
+            .bg(rgba(if is_dark { 0xffffff1f } else { 0xffffffd9 }))
+            .border_1().border_color(rgba(if is_dark { 0xffffff33 } else { 0x1f6feb26 }))
+            .flex().items_center().justify_center()
+            .child(
+                div().flex().flex_wrap().w(px(35.)).h(px(35.)).gap(px(5.))
+                    .child(tile(if is_dark { 0x4a9eff } else { 0x1f6feb }))
+                    .child(tile(if is_dark { 0xdbe9ff } else { 0x8ab8f8 }))
+                    .child(tile(if is_dark { 0x7fb5ff } else { 0x2f6fd6 }))
+                    .child(tile(if is_dark { 0x6f90c4 } else { 0xbdd7fb })),
+            );
+
+        let chip = |ic: &str, label: &str| {
+            div().h(px(27.)).px(px(11.)).rounded(px(14.)).bg(rgba(chip_bg))
+                .flex().items_center().gap(px(6.))
+                .child(icon(ic, 13., chip_icon))
+                .child(div().text_size(px(11.5)).text_color(rgb(chip_fg)).child(label.to_owned()))
+        };
+
+        let hero = div()
+            .relative()
+            .w_full()
+            .h(px(208.))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(linear_gradient(135., linear_color_stop(rgb(hero_top), 0.), linear_color_stop(rgb(hero_bot), 1.)))
+            // 柔光圆斑做背景层次（低透明度叠加，不用滤镜也干净）。
+            .child(div().absolute().right(px(-60.)).top(px(-120.)).w(px(300.)).h(px(300.)).rounded(px(150.)).bg(rgba(0x4a9eff24)))
+            .child(div().absolute().right(px(150.)).top(px(-70.)).w(px(190.)).h(px(190.)).rounded(px(95.)).bg(rgba(0x4a9eff18)))
+            .child(
+                div().absolute().right(px(16.)).top(px(14.))
+                    .child(self.icon_btn("welcome-close-x", "x", 28., 28., hero_sub).on_click(cx.listener(|s, _, w, cx| {
+                        s.close_welcome(w, cx);
+                    }))),
+            )
+            .child(
+                div().relative().size_full().px(px(28.)).pt(px(28.)).flex().flex_col()
+                    .child(
+                        div().flex().items_center().gap(px(16.))
+                            .child(mosaic)
+                            .child(
+                                div().flex().flex_col().gap(px(6.))
+                                    .child(
+                                        div().flex().items_center().gap(px(10.))
+                                            .child(div().text_size(px(26.)).font_weight(FontWeight::BOLD).text_color(rgb(hero_fg)).child("欢迎使用 Cubby"))
+                                            .child(
+                                                div().px(px(8.)).py(px(2.)).rounded(px(9.))
+                                                    .bg(rgba(if is_dark { 0xffffff24 } else { 0x1f6feb1f }))
+                                                    .text_size(px(11.)).text_color(rgb(hero_sub))
+                                                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                            ),
+                                    )
+                                    .child(div().text_size(px(13.)).text_color(rgb(hero_sub)).child("克制的资源预览工具 · 把散落各处的素材收进一座整齐的库")),
+                            ),
+                    )
+                    .child(
+                        div().mt(px(24.)).flex().items_center().gap(px(8.))
+                            .child(chip("image", "原片 / 3D / 全景预览"))
+                            .child(chip("folder", "Eagle / Billfish 导入"))
+                            .child(chip("tag", "标签、评分与查重")),
+                    ),
+            );
+
+        let feature = |ic: &str, title: &str, sub: &str| {
+            div().flex_1().min_w_0().rounded(px(10.)).p(px(10.))
+                .bg(rgb(pal.card)).border_1().border_color(rgb(pal.line))
+                .flex().flex_col().gap(px(4.))
+                .child(
+                    div().flex().items_center().gap(px(6.))
+                        .child(icon(ic, 13., pal.accent))
+                        .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(pal.text)).child(title.to_owned())),
+                )
+                .child(div().text_size(px(11.)).text_color(rgb(pal.weak)).child(sub.to_owned()))
+        };
+
+        let hint_text = match &hint {
+            Some(msg) => msg.clone(),
+            None => "在 Edge 官方扩展商店一键安装，也可以在本地手动加载".to_string(),
+        };
+
+        let edge_card = div()
+            .w_full()
+            .rounded(px(14.))
+            .border_1()
+            .border_color(rgba((pal.accent << 8) | 0x59))
+            .bg(rgba((pal.accent << 8) | 0x12))
+            .p(px(18.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                div().flex().items_center().gap(px(13.))
+                    .child(
+                        div().w(px(46.)).h(px(46.)).flex_shrink_0().rounded(px(13.))
+                            .bg(linear_gradient(135., linear_color_stop(rgb(0x4a9eff), 0.), linear_color_stop(rgb(0x1f6feb), 1.)))
+                            .shadow_lg()
+                            .flex().items_center().justify_center()
+                            .child(icon("puzzle", 25., 0xffffff)),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().flex().flex_col().gap(px(4.))
+                            .child(div().text_size(px(15.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(pal.text)).child("Edge 浏览器插件 · 网页素材抓取"))
+                            .child(div().text_size(px(12.)).text_color(rgb(pal.weak)).child("逛网页看到好素材，不用右键另存再拖回库里")),
+                    )
+                    .child(
+                        div().px(px(9.)).py(px(3.)).rounded(px(10.))
+                            .bg(rgba((pal.accent << 8) | 0x24))
+                            .text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(pal.accent))
+                            .child("推荐安装"),
+                    ),
+            )
+            .child(
+                div().flex().gap(px(9.))
+                    .child(feature("download", "右键一键保存", "图片 / SVG / 音视频"))
+                    .child(feature("layers", "整页批量抓取", "Alt + S 收走整页素材"))
+                    .child(feature("check", "自动归入下载", "去重整理进收藏夹")),
+            )
+            .child(
+                div().id("welcome-install-edge")
+                    .w_full().h(px(44.)).rounded(px(11.))
+                    .bg(linear_gradient(90., linear_color_stop(rgb(0x3b95ff), 0.), linear_color_stop(rgb(0x1f6feb), 1.)))
+                    .hover(move |d| d.bg(linear_gradient(90., linear_color_stop(rgb(0x52a2ff), 0.), linear_color_stop(rgb(0x2c7df5), 1.))))
+                    .cursor_pointer()
+                    .flex().items_center().justify_center().gap(px(8.))
+                    .child(icon("download", 17., 0xffffff))
+                    .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xffffff)).child("给 Edge 安装插件"))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        match extension::open_edge_store() {
+                            Ok(()) => {
+                                s.welcome_hint = Some("已为你打开 Edge 商店，点击页面上的「获取」即可完成安装".into());
+                                s.status = "请在 Edge 商店中点击「获取」完成插件安装".into();
+                                s.status_bad = false;
+                            }
+                            Err(err) => {
+                                s.welcome_open = false;
+                                s.menu.settings_page = Some(SettingsPage::Capture);
+                                s.status = format!("{} · {err}", tr("无法打开 Edge 商店"));
+                                s.status_bad = true;
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div().flex().items_center().justify_between().gap(px(10.))
+                    .child(
+                        div().flex_1().min_w_0().flex().items_center().gap(px(5.))
+                            .when(hint.is_some(), |d| d.child(icon("check", 13., pal.ok)))
+                            .child(
+                                div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(if hint.is_some() { pal.ok } else { pal.weak }))
+                                    .child(hint_text),
+                            ),
+                    )
+                    .child(
+                        div().flex_shrink_0().flex().items_center().gap(px(6.))
+                            .child(
+                                div().id("welcome-manual-ext")
+                                    .px(px(8.)).py(px(4.)).rounded(px(6.)).cursor_pointer()
+                                    .text_size(px(11.5)).text_color(rgb(pal.accent))
+                                    .hover(move |d| d.bg(rgba((pal.accent << 8) | 0x1c)))
+                                    .child("手动安装扩展")
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.open_extension_page(extension::Browser::Edge, cx);
+                                        s.welcome_hint = Some("已打开 Edge 扩展页：开启「开发人员模式」后点「加载解压缩的扩展」".into());
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div().id("welcome-ext-guide")
+                                    .px(px(8.)).py(px(4.)).rounded(px(6.)).cursor_pointer()
+                                    .text_size(px(11.5)).text_color(rgb(pal.weak))
+                                    .hover(move |d| d.bg(rgb(pal.hover)).text_color(rgb(pal.text)))
+                                    .child("详细教程")
+                                    .on_click(cx.listener(|s, _, w, cx| {
+                                        s.close_welcome(w, cx);
+                                        s.menu.settings_page = Some(SettingsPage::Capture);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+
+        let checkbox = div()
+            .id("welcome-dont-show")
+            .flex().items_center().gap(px(8.))
+            .py(px(4.)).px(px(2.)).rounded(px(6.))
+            .cursor_pointer()
+            .hover(move |d| d.bg(rgb(pal.hover)))
+            .on_click(cx.listener(|s, _, _, cx| {
+                s.store.settings.show_welcome = !s.store.settings.show_welcome;
+                s.persist(cx);
+            }))
+            .child(
+                div().w(px(17.)).h(px(17.)).rounded(px(4.)).border_1()
+                    .when(dont_show, |d| d.bg(rgb(pal.accent)).border_color(rgb(pal.accent)))
+                    .when(!dont_show, |d| d.bg(rgb(pal.card)).border_color(rgb(pal.weak)))
+                    .flex().items_center().justify_center()
+                    .when(dont_show, |d| d.child(icon("check", 12., 0xffffff))),
+            )
+            .child(div().text_size(px(12.5)).text_color(rgb(pal.text)).child("下次打开软件时候不再显示"));
+
+        let footer = div()
+            .w_full()
+            .px(px(22.))
+            .py(px(13.))
+            .border_t_1()
+            .border_color(rgb(pal.line))
+            .bg(rgb(pal.bg))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(checkbox)
+            .child(
+                div().id("welcome-start")
+                    .h(px(34.)).px(px(22.)).rounded(px(8.))
+                    .bg(rgb(pal.accent))
+                    .hover(move |d| d.bg(rgb(0x3b95ff)))
+                    .cursor_pointer()
+                    .flex().items_center().justify_center()
+                    .text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(rgb(0xffffff))
+                    .child("开始使用")
+                    .on_click(cx.listener(|s, _, w, cx| s.close_welcome(w, cx))),
+            );
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x00000080))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|s, _, w, cx| s.close_welcome(w, cx)))
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("welcome-card")
+                    .w(px(680.))
+                    .max_w(relative(0.94))
+                    .rounded(px(18.))
+                    .bg(rgb(pal.card))
+                    .border_1()
+                    .border_color(rgb(pal.line))
+                    .overflow_hidden()
+                    .text_color(rgb(pal.text))
+                    .shadow(vec![
+                        BoxShadow { color: hsla(0., 0., 0., 0.45), offset: point(px(0.), px(24.)), blur_radius: px(64.), spread_radius: px(-8.) },
+                        BoxShadow { color: hsla(0., 0., 0., 0.25), offset: point(px(0.), px(4.)), blur_radius: px(16.), spread_radius: px(0.) },
+                    ])
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    .child(hero)
+                    .child(div().w_full().p(px(20.)).pt(px(18.)).flex().flex_col().child(edge_card))
+                    .child(footer),
+            )
+    }
+
+    /// 目标位置选择弹窗：外观与模型预览 `texture_browser` 一致，只是网格只列子文件夹、只能选目录。
+    fn import_target_panel(&mut self, cx: &mut Context<Self>) -> Div {
+        let pal = self.pal();
+        let Some(d) = self.import_target.as_ref() else { return div() };
+        let title_text = match &d.source {
+            PendingImport::Library { kind: ImportKind::Eagle, .. } => tr("选择导入位置 · Eagle").to_owned(),
+            PendingImport::Library { kind: ImportKind::Billfish, .. } => tr("选择导入位置 · Billfish").to_owned(),
+            PendingImport::Packs { .. } => tr("选择导入位置 · Eagle 素材包").to_owned(),
+        };
+        let dir = d.dir.clone();
+        let selected = d.selected.clone();
+        let total = d.total_pages();
+        let page = d.page.min(total - 1);
+        let items = d.page_items();
+        let loading = d.rx.is_some();
+        let error = d.error.clone();
+        let area = d.map_area.clone();
+        let map_offset = d.map_offset;
+
+        let mut locations = div().id("imp-tgt-locations").w(px(132.)).h_full().overflow_y_scroll().flex_shrink_0()
+            .flex().flex_col().gap(px(4.)).pr(px(6.)).border_r_1().border_color(rgb(pal.line));
+        let mut seen = std::collections::HashSet::new();
+        for (i, p) in self.nav.tabs.iter().map(|t| t.path().to_owned())
+            .chain(self.store.settings.roots.iter().cloned())
+            .chain(self.store.settings.favorites.iter().cloned()).enumerate()
+        {
+            if !seen.insert(p.clone()) { continue; }
+            let name = backend::tab_label(&p);
+            locations = locations.child(
+                div().id(("imp-tgt-place", i)).cursor_pointer().px(px(6.)).py(px(5.)).rounded(px(5.))
+                    .flex_shrink_0().overflow_hidden().whitespace_nowrap().text_ellipsis()
+                    .when(dir == p, |d| d.bg(rgb(pal.active))).hover(move |d| d.bg(rgb(pal.hover)))
+                    .child(name)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if let Some(d) = &mut s.import_target { d.browse(p.clone()); }
+                        cx.notify();
+                    })),
+            );
+        }
+
+        let mut grid = div().flex().flex_wrap().gap(px(7.)).w_full();
+        if items.is_empty() {
+            let message = match &error {
+                Some(e) => e.clone(),
+                None if loading => "正在读取…".to_string(),
+                None => tr("此文件夹内没有子文件夹").to_owned(),
+            };
+            grid = grid.child(div().text_color(rgb(pal.weak)).child(message));
+        }
+        for (i, path) in items.into_iter().enumerate() {
+            let is_sel = path == selected;
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+            let tile = div().id(("imp-tgt-tile", page * ImportTargetDialog::PAGE_SIZE + i))
+                .w(px(98.)).h(px(102.)).rounded(px(6.))
+                .cursor_pointer().p(px(5.)).flex().flex_col().gap(px(4.))
+                .border_1().border_color(rgb(if is_sel { pal.accent } else { pal.well }))
+                .bg(rgb(if is_sel { pal.active } else { pal.well }))
+                .hover(move |d| d.bg(rgb(pal.hover)))
+                .child(div().w_full().h(px(70.)).flex().items_center().justify_center()
+                    .child(icon("folder", 24., if is_sel { pal.accent } else { pal.weak })))
+                .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name))
+                .on_click(cx.listener(move |s, ev: &ClickEvent, _, cx| {
+                    if let Some(d) = &mut s.import_target {
+                        if ev.click_count() >= 2 { d.browse(path.clone()); } else { d.select_folder(path.clone()); }
+                    }
+                    cx.notify();
+                }));
+            grid = grid.child(tile);
+        }
+
+        let parent = dir.parent().map(|p| p.to_path_buf());
+        let limit = |offset: Point<Pixels>, size: Size<Pixels>| {
+            let w = f32::from(size.width);
+            let h = f32::from(size.height);
+            let dx = ((w + (w * 0.94).min(820.)) / 2. - 120.).max(0.);
+            let margin = ((h - (h * 0.88).min(610.)) / 2.).max(0.);
+            point(offset.x.clamp(px(-dx), px(dx)), offset.y.clamp(px(-margin), px((h - margin - 54.).max(0.))))
+        };
+        let offset = limit(map_offset, area.get());
+
+        let title = div().flex().items_center().gap(px(8.))
+            .child(
+                div().flex_1().h(px(24.)).cursor(CursorStyle::OpenHand)
+                    .child(title_text)
+                    .on_mouse_down(MouseButton::Left, cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                        if let Some(d) = &mut s.import_target { d.map_grab = Some(e.position - d.map_offset); }
+                        cx.stop_propagation();
+                    })),
+            )
+            .child(self.icon_btn("imp-tgt-close", "x", 22., 22., pal.weak)
+                .on_click(cx.listener(|s, _, w, cx| s.cancel_import_target(w, cx))));
+
+        let bar = div().flex().items_center().gap(px(6.))
+            .child(self.icon_btn("imp-tgt-up", "arrow-up", 22., 22., if parent.is_some() { pal.text } else { pal.weak })
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if let (Some(p), Some(d)) = (parent.clone(), s.import_target.as_mut()) { d.browse(p); }
+                    cx.notify();
+                })))
+            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap()
+                .child(backend::win32_path(&dir).display().to_string()))
+            .child(self.icon_btn("imp-tgt-prev", "chevron-left", 20., 20., pal.text)
+                .on_click(cx.listener(|s, _, _, cx| {
+                    if let Some(d) = &mut s.import_target { d.page = d.page.min(d.total_pages() - 1).saturating_sub(1); }
+                    cx.notify();
+                })))
+            .child(format!("{} / {}", page + 1, total))
+            .child(self.icon_btn("imp-tgt-next", "chevron-right", 20., 20., pal.text)
+                .on_click(cx.listener(|s, _, _, cx| {
+                    if let Some(d) = &mut s.import_target {
+                        let last = d.total_pages() - 1;
+                        d.page = (d.page.min(last) + 1).min(last);
+                    }
+                    cx.notify();
+                })));
+
+        let footer = div().flex().items_center().gap(px(8.)).pt(px(8.)).border_t_1().border_color(rgb(pal.line))
+            .child(
+                div().flex_1().min_w_0().flex().flex_col().gap(px(3.))
+                    .child(
+                        div().flex().items_center().gap(px(6.)).overflow_hidden()
+                            .child(div().flex_shrink_0().text_size(px(11.5)).text_color(rgb(pal.weak)).child(tr("目标文件夹：")))
+                            .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap()
+                                .child(backend::win32_path(&selected).display().to_string())),
+                    )
+                    .child(div().text_size(px(11.)).text_color(rgb(pal.weak)).child(tr("单击选择文件夹，双击进入子文件夹"))),
+            )
+            .child(self.button("imp-tgt-enter", tr("打开子文件夹")).on_click(cx.listener(|s, _, _, cx| {
+                if let Some(d) = s.import_target.as_mut() {
+                    let target = d.selected.clone();
+                    d.browse(target);
+                }
+                cx.notify();
+            })))
+            .child(self.button("imp-tgt-cancel", "取消").on_click(cx.listener(|s, _, w, cx| s.cancel_import_target(w, cx))))
+            .child(
+                self.button("imp-tgt-confirm", tr("导入到此文件夹"))
+                    .bg(rgb(pal.accent)).text_color(rgb(0xffffff))
+                    .hover(move |d| d.bg(rgb(pal.accent)))
+                    .on_click(cx.listener(|s, _, w, cx| s.confirm_import_target(w, cx))),
+            );
+
+        div().absolute().inset_0().occlude().bg(rgba(0x00000066)).flex().items_center().justify_center()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_children_prepainted(move |bounds, _, _| {
+                if let Some(b) = bounds.first() { area.set(b.size); }
+            })
+            .on_mouse_move(cx.listener(move |s, e: &MouseMoveEvent, _, cx| {
+                if let Some(d) = &mut s.import_target {
+                    if let Some(start) = d.map_grab {
+                        if !e.dragging() { d.map_grab = None; return; }
+                        let delta = e.position - start;
+                        d.map_offset = limit(delta, d.map_area.get());
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|s, _, _, _| {
+                if let Some(d) = &mut s.import_target { d.map_grab = None; }
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|s, _, _, _| {
+                if let Some(d) = &mut s.import_target { d.map_grab = None; }
+            }))
+            .child(
+                div().relative().left(offset.x).top(offset.y).w(relative(0.94)).max_w(px(820.)).h(relative(0.88)).max_h(px(610.))
+                    .rounded(px(12.)).bg(rgb(pal.card)).text_color(rgb(pal.text)).text_size(px(12.)).p(px(14.))
+                    .flex().flex_col().gap(px(10.)).shadow_lg()
+                    .child(title).child(bar)
+                    .child(div().flex_1().min_h_0().flex().gap(px(10.)).child(locations)
+                        .child(div().id(("imp-tgt-grid", page)).flex_1().min_w_0().h_full().overflow_y_scroll().child(grid)))
+                    .child(footer),
+            )
+    }
+
+    /// 打开 `.eaglepack` 导入：先在独立线程弹原生文件框选来源，选好后交回主线程选目标文件夹。
+    fn open_eaglepack_import(&mut self, owner: Option<isize>, cx: &mut Context<Self>) {
+        if self.job.busy {
+            self.status = "请等待当前文件任务完成".into();
+            self.status_bad = true;
+            cx.notify();
+            return;
+        }
+        let tx = self.scan.import_tx.clone();
+        std::thread::spawn(move || {
+            let _com = init_com_sta();
+            #[cfg(windows)]
+            let picked = prompt_eaglepack_files(owner);
+            #[cfg(not(windows))]
+            let picked: Result<Vec<PathBuf>, String> = Err("当前平台不支持原生文件选择框".into());
+            match picked {
+                Ok(paths) if paths.is_empty() => {}
+                Ok(paths) => {
+                    let _ = tx.send(ImportEvent::PickTarget(PendingImport::Packs { packs: paths }));
+                }
+                Err(e) => {
+                    let _ = tx.send(ImportEvent::Done(ImportReport {
+                        error: Some(e),
+                        ..ImportReport::default()
+                    }));
+                }
+            }
+        });
     }
 
     fn open_dupes(&mut self, cx: &mut Context<Self>) {
@@ -21115,6 +23294,7 @@ impl Root {
         let mut failed = 0usize;
         // 只报「失败 3 项」用户没法判断是重名、被占用还是没权限，所以把原因
         // 带回状态栏；最多留 3 条样本，免得把状态栏撑爆。
+        let mut moved=Vec::new();
         let mut reasons: Vec<String> = Vec::new();
         for item in &batch.items {
             if !item.changes() {
@@ -21131,7 +23311,7 @@ impl Root {
                 continue;
             }
             match std::fs::rename(&item.from, &target) {
-                Ok(()) => done += 1,
+                Ok(()) => { done+=1; moved.push((item.from.clone(),target)); },
                 Err(error) => {
                     failed += 1;
                     if reasons.len() < 3 {
@@ -21139,6 +23319,10 @@ impl Root {
                     }
                 }
             }
+        }
+        if !moved.is_empty() {
+            commands::sync_smart_links(&mut self.store.settings.smart,&moved);
+            self.store.save().ok();
         }
         self.status = if failed == 0 {
             format!("已重命名 {done} 项")
@@ -21338,6 +23522,12 @@ impl Root {
     }
 
     fn open_watermark_files(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.export_state.watermark.as_ref().is_some_and(|wm|wm.running) {
+            self.close_menus();
+            self.job.progress_open=true;
+            cx.notify();
+            return;
+        }
         let dark = self.store.settings.dark;
         // 多层优先；旧设置只有单层 `watermark`。
         let layer_options = if self.store.settings.watermark_layers.is_empty() {
@@ -21378,7 +23568,7 @@ impl Root {
             base_key: None,
             base_rx: None,
             rx: None,
-            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel: Arc::new(control::Control::default()),
             started: Instant::now(),
             elapsed: 0.0,
             bounds: Rc::new(Cell::new(Bounds::default())),
@@ -22198,7 +24388,6 @@ impl Root {
                             changed = true;
                         }
                         Ok(watermark::Event::Done) => {
-                            wm.done = wm.files.len();
                             finished = true;
                             break;
                         }
@@ -22220,8 +24409,8 @@ impl Root {
             }
         }
         if let Some((done, total, failed)) = finished_note {
-            self.log_task("批量水印", format!("{done}/{total} 项"), failed == 0);
-            self.status = if failed == 0 {
+            self.log_task("批量水印", format!("{done}/{total} 项"), done==total && failed == 0);
+            self.status = if done<total {format!("水印已停止 · {done}/{total} 项")} else if failed == 0 {
                 format!("水印完成：{done}/{total} 项")
             } else {
                 format!("水印完成：{done}/{total} 项，{failed} 项失败")
@@ -22280,7 +24469,7 @@ impl Root {
         wm.failed.clear();
         wm.started = Instant::now();
         wm.elapsed = 0.0;
-        wm.cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        wm.cancel = Arc::new(control::Control::default());
         wm.rx = Some(watermark::spawn(wm.files.clone(), layers.clone(), wm.cancel.clone()));
         self.store.settings.watermark = layers.first().cloned();
         self.store.settings.watermark_layers = layers;
@@ -22538,19 +24727,8 @@ impl Root {
             );
         }
         // 「开始处理 / 停止处理」挪到顶栏正中（用户 2026-12-16 截图）。
-        let action = if running {
-            self.button("wm-cancel", "停止处理")
-                .on_click(cx.listener(|s, _, _, cx| {
-                    if let Some(wm) = &mut s.export_state.watermark {
-                        wm.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    cx.notify();
-                }))
-        } else {
-            let verb = if done > 0 && done == total { "重新处理" } else { "开始处理" };
-            self.button("wm-start", format!("{verb}（{total}）"))
-                .on_click(cx.listener(|s, _, _, cx| s.start_watermark(cx)))
-        };
+        let verb=if done>0 && done==total {"重新处理"}else{"开始处理"};
+        let action=self.button("wm-start",format!("{verb}（{total}）")).on_click(cx.listener(|s,_,_,cx|s.start_watermark(cx)));
         let header_left = div().flex_1().min_w_0().flex().items_center().gap(px(9.)).overflow_hidden()
             .child(div().flex_shrink_0().text_size(px(13.)).text_color(rgb(pal.text))
                 .child(format!("批量添加水印 · {total} 项")))
@@ -22567,7 +24745,8 @@ impl Root {
             .px(px(14.)).bg(rgb(pal.bg)).border_b_1().border_color(rgb(pal.line))
             .window_control_area(WindowControlArea::Drag)
             .child(header_left)
-            .child(div().flex_shrink_0().occlude().child(action))
+            .when(running, |d|d.child(self.task_buttons("wm-panel",&wm.cancel,cx).occlude()))
+            .when(!running, |d|d.child(div().flex_shrink_0().occlude().child(action)))
             .child(header_right);
 
         // ---------------- 右侧参数栏 ----------------
@@ -23151,17 +25330,15 @@ fn main() {
                 // Alt+F4 / 系统菜单关闭走的是 WM_CLOSE，不经过标题栏那个 ✕，
                 // 这里也把两个弹出小窗一起收掉（否则进程留在后台）。
                 let weak = root.downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
+                window.on_window_should_close(cx, move |w, cx| {
                     if let Some(root) = weak.upgrade() {
-                        root.update(cx, |root, cx| {
-                            root.close_side_popouts(cx);
-                            // 参考画布 / 拼贴也要收掉，否则进程留着不走（见
-                            // `close_aux_windows` 的说明）。
-                            root.close_aux_windows(cx);
-                            // 关窗前把设置落盘一次：滚动位置这类「随手改、不触发 persist」
-                            // 的状态才不会丢（用户 2026-11-29：打开要回到上次的位置）。
-                            root.store.save().ok();
-                        });
+                        let allow = root.update(cx, |root, cx| root.should_close_main(w, cx));
+                        if !allow {
+                            return false;
+                        }
+                        if let Some(handle) = root.update(cx, |root, _| root.tray.take()) {
+                            handle.shutdown();
+                        }
                     }
                     // 兜底退出：不依赖「所有窗口都关掉」这个条件。任何一个辅助窗口
                     // 没关成（或隐藏窗口还挂在 `cx.windows()` 里），进程就会留在后台
@@ -23190,7 +25367,7 @@ mod submenu_close_tests {
     use std::time::{Duration, Instant};
 
     /// 用户 2026-12-08：「二级右键鼠标挪开后不消」。
-    #[test]
+    #[::core::prelude::v1::test]
     fn closes_after_grace_when_pointer_left() {
         let now = Instant::now();
         let grace = Duration::from_millis(SUBMENU_CLOSE_GRACE_MS);
@@ -23202,7 +25379,7 @@ mod submenu_close_tests {
     }
 
     /// 指针已经压在二级卡片上：不管过多久都不该关。
-    #[test]
+    #[::core::prelude::v1::test]
     fn stays_open_while_pointer_is_on_card() {
         let now = Instant::now();
         let long_after = now + Duration::from_secs(5);
@@ -23210,10 +25387,227 @@ mod submenu_close_tests {
     }
 
     /// 没有待关闭计时（例如还停在二级上、已取消）：永不关闭。
-    #[test]
+    #[::core::prelude::v1::test]
     fn nothing_scheduled_never_closes() {
         assert!(!submenu_should_close(None, false, Instant::now() + Duration::from_secs(10)));
         assert!(!submenu_should_close(None, true, Instant::now() + Duration::from_secs(10)));
+    }
+}
+
+#[cfg(test)]
+mod eaglepack_import_tests {
+    use super::{
+        brand_import_card_pos, import_eaglepacks, pack_relative_dirs, sanitize_folder_segment,
+    };
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+
+    fn write_test_pack(dir: &Path) -> PathBuf {
+        let pack = dir.join("icons.eaglepack");
+        let file = std::fs::File::create(&pack).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+
+        let meta_a1 = serde_json::json!({
+            "id": "A1", "name": "star", "ext": "svg", "folders": ["SUB"],
+            "tags": ["UI", "线性"], "star": 4, "annotation": "四星图标", "url": "https://example.com/star"
+        });
+        let pack_json = serde_json::json!({
+            "images": [
+                meta_a1,
+                { "id": "A2", "name": "star", "ext": "svg", "folders": ["ROOT"] },
+                { "id": "A3", "name": "gone", "ext": "svg", "folders": ["SUB"], "isDeleted": true },
+                { "id": "A4", "name": "star", "ext": "svg", "folders": ["SUB"], "tags": [] }
+            ],
+            "folder": {
+                "id": "ROOT", "name": "Majesticons", "children": [
+                    { "id": "SUB", "name": "solid", "children": [] }
+                ]
+            }
+        });
+        writer.start_file("pack.json", opts).unwrap();
+        writer.write_all(serde_json::to_vec(&pack_json).unwrap().as_slice()).unwrap();
+
+        writer.start_file("A1.info/metadata.json", opts).unwrap();
+        writer.write_all(serde_json::to_vec(&meta_a1).unwrap().as_slice()).unwrap();
+        writer.start_file("A1.info/star.svg", opts).unwrap();
+        writer.write_all(b"<svg>a1</svg>").unwrap();
+
+        // A2 故意不写 metadata.json：验证 eaglepack 解包会用 pack.json 补齐。
+        writer.start_file("A2.info/star.svg", opts).unwrap();
+        writer.write_all(b"<svg>a2</svg>").unwrap();
+
+        writer.start_file("A3.info/gone.svg", opts).unwrap();
+        writer.write_all(b"<svg>gone</svg>").unwrap();
+
+        writer.start_file("A4.info/metadata.json", opts).unwrap();
+        writer
+            .write_all(b"{\"id\":\"A4\",\"name\":\"star\",\"ext\":\"svg\",\"folders\":[\"SUB\"]}")
+            .unwrap();
+        writer.start_file("A4.info/star.svg", opts).unwrap();
+        writer.write_all(b"<svg>a4</svg>").unwrap();
+
+        writer.finish().unwrap();
+        pack
+    }
+
+    #[::core::prelude::v1::test]
+    fn folder_segment_sanitizes_windows_illegal_names() {
+        assert_eq!(sanitize_folder_segment(" so/lid:* ", "x"), "so_lid__");
+        assert_eq!(sanitize_folder_segment("", "pack"), "pack");
+        assert_eq!(sanitize_folder_segment("CON", "x"), "CON_");
+        assert_eq!(sanitize_folder_segment("normal.name", "x"), "normal.name");
+    }
+
+    #[::core::prelude::v1::test]
+    fn pack_relative_dirs_maps_root_and_children() {
+        use serpent_import::eagle::EagleFolder;
+        let folders = vec![
+            EagleFolder { folder_id: "R".into(), parent_folder_id: None, name: "Majesticons".into(), description: None },
+            EagleFolder { folder_id: "C".into(), parent_folder_id: Some("R".into()), name: "solid".into(), description: None },
+        ];
+        let map = pack_relative_dirs(&folders, "pack");
+        assert_eq!(map["R"], PathBuf::from("Majesticons"));
+        assert_eq!(map["C"], PathBuf::from("Majesticons").join("solid"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn import_eaglepack_keeps_tree_meta_and_avoids_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = write_test_pack(dir.path());
+        let target = dir.path().join("out");
+        std::fs::create_dir_all(&target).unwrap();
+
+        let report = import_eaglepacks(std::slice::from_ref(&pack), &target);
+        assert!(report.error.is_none(), "unexpected error: {:?}", report.error);
+        assert_eq!(report.failed, 0);
+        assert_eq!(report.copied.len(), 3, "A3 已删除，应只导入 A1/A2/A4 三条");
+
+        let solid = target.join("Majesticons").join("solid");
+        assert_eq!(std::fs::read_to_string(solid.join("star.svg")).unwrap(), "<svg>a1</svg>");
+        assert_eq!(std::fs::read_to_string(solid.join("1-star.svg")).unwrap(), "<svg>a4</svg>");
+        assert_eq!(
+            std::fs::read_to_string(target.join("Majesticons").join("star.svg")).unwrap(),
+            "<svg>a2</svg>"
+        );
+        assert!(!target.join("Majesticons").join("solid").join("gone.svg").exists());
+        assert!(!target.join("gone.svg").exists());
+
+        let (_, meta) = report
+            .copied
+            .iter()
+            .find(|(p, _)| p == &solid.join("star.svg"))
+            .expect("A1 应落在 solid/star.svg");
+        assert_eq!(meta.tags, vec!["UI".to_string(), "线性".to_string()]);
+        assert_eq!(meta.rating, 4);
+        assert_eq!(meta.note, "四星图标");
+        assert_eq!(meta.source, "https://example.com/star");
+
+        // 再导一次：同名文件不覆盖，追加新副本。
+        let second = import_eaglepacks(std::slice::from_ref(&pack), &target);
+        assert_eq!(second.copied.len(), 3);
+        assert!(solid.join("2-star.svg").is_file() && solid.join("3-star.svg").is_file());
+        assert_eq!(std::fs::read_to_string(solid.join("star.svg")).unwrap(), "<svg>a1</svg>");
+    }
+
+    #[::core::prelude::v1::test]
+    fn import_eaglepacks_partial_failure_still_imports_valid_packs() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = write_test_pack(dir.path());
+        let bogus = dir.path().join("说明.txt");
+        std::fs::write(&bogus, b"not an eaglepack").unwrap();
+
+        let target = dir.path().join("mixed");
+        let report = import_eaglepacks(&[bogus.clone(), pack], &target);
+        assert_eq!(report.copied.len(), 3);
+        assert_eq!(report.failed, 1);
+        assert!(report.error.is_none());
+
+        let only_bad = import_eaglepacks(&[bogus], &target);
+        assert!(only_bad.copied.is_empty());
+        assert!(only_bad.error.is_some());
+    }
+
+    #[::core::prelude::v1::test]
+    fn import_target_scan_lists_only_subfolders() {
+        use super::{scan_subfolders, ImportTargetDialog, PendingImport};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sub_a").join("deep")).unwrap();
+        std::fs::create_dir_all(dir.path().join("sub_b")).unwrap();
+        std::fs::write(dir.path().join("a.svg"), b"<svg/>").unwrap();
+        std::fs::write(dir.path().join("note.txt"), b"hello").unwrap();
+
+        let listed = scan_subfolders(dir.path()).unwrap();
+        assert_eq!(listed.len(), 2, "只能列出子文件夹，不能把文件列进来");
+        assert!(listed.iter().all(|p| p.is_dir()));
+
+        let mut dlg = ImportTargetDialog::open(
+            PendingImport::Packs { packs: vec![] },
+            dir.path().join("a.svg"), // 起点传了文件路径也能退回所在目录
+        );
+        assert_eq!(dlg.dir, dir.path());
+        assert_eq!(dlg.selected, dir.path());
+        let rx = dlg.rx.take().expect("open 应立即开始扫描");
+        let scanned = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(scanned.len(), 2);
+        dlg.items = scanned;
+
+        // 单击改选目标子文件夹，不改变当前浏览目录。
+        let sub_b = dir.path().join("sub_b");
+        dlg.select_folder(sub_b.clone());
+        assert_eq!(dlg.selected, sub_b);
+        assert_eq!(dlg.dir, dir.path());
+
+        // 分页与贴图选择弹窗一致：每页 24 个。
+        dlg.items = (0..30).map(|i| dir.path().join(format!("f{i:02}"))).collect();
+        assert_eq!(dlg.total_pages(), 2);
+        assert_eq!(dlg.page_items().len(), 24);
+        dlg.page = 1;
+        assert_eq!(dlg.page_items().len(), 6);
+
+        // 浏览指定子文件夹时，默认目标也跟着切到该子文件夹。
+        let deep = dir.path().join("sub_a").join("deep");
+        dlg.browse(deep.clone());
+        assert_eq!(dlg.dir, deep);
+        assert_eq!(dlg.selected, deep);
+    }
+
+    #[::core::prelude::v1::test]
+    fn import_into_chosen_subfolder_respects_target_location() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack = write_test_pack(dir.path());
+        let dest = dir.path().join("用户选的目录").join("子文件夹");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        let report = super::run_pending_import(
+            super::PendingImport::Packs { packs: vec![pack] },
+            &dest,
+        );
+        assert!(report.error.is_none(), "err={:?}", report.error);
+        assert_eq!(report.copied.len(), 3);
+        assert_eq!(report.target.as_deref(), Some(dest.as_path()));
+        // 包内目录结构建在用户选定的目标子文件夹下面，而不是上级或当前浏览目录。
+        assert!(dest.join("Majesticons").join("solid").join("star.svg").is_file());
+        assert!(!dir.path().join("用户选的目录").join("Majesticons").exists());
+        assert!(!dir.path().join("Majesticons").exists());
+    }
+
+    #[::core::prelude::v1::test]
+    fn brand_import_card_stays_inside_viewport() {
+        for (w, h) in [(1920.0, 1080.0), (1024.0, 768.0), (640.0, 360.0), (240.0, 120.0)] {
+            let (x, y) = brand_import_card_pos(w, h);
+            assert!(x >= 4.0 && y >= 4.0, "viewport {w}x{h} -> ({x}, {y})");
+            if w >= 244.0 {
+                assert!(x + 236.0 <= w, "card overflows right edge of {w}: x={x}");
+            }
+            if h >= 110.0 {
+                assert!(y + 102.0 <= h, "card overflows bottom edge of {h}: y={y}");
+            }
+        }
+        // 常规窗口宽度下贴在一级菜单右侧。
+        let (x, _) = brand_import_card_pos(1280.0, 800.0);
+        assert!(x > 230.0);
     }
 }
 
@@ -23224,7 +25618,7 @@ mod frames_tab_tests {
 
     /// 用户 2026-12-10：「如果序列导入新文件替换了，刷新页应该刷新序列这个页面，
     /// 不应该退回没展开的情况」—— 换帧 / 补帧后要能认回同一段序列。
-    #[test]
+    #[::core::prelude::v1::test]
     fn frames_tab_recognises_the_same_sequence_after_replacement() {
         let dir = tempfile::tempdir().unwrap();
         for index in 1..=6 {
@@ -23255,7 +25649,7 @@ mod frames_tab_tests {
     }
 
     /// 帧列表真的变了才替换 entries —— 这个比较决定了「换帧后网格会不会更新」。
-    #[test]
+    #[::core::prelude::v1::test]
     fn frame_entries_compare_by_path_size_and_mtime() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.png");
@@ -23274,7 +25668,7 @@ mod prefetch_tests {
     use super::Root;
 
     /// 预取窗口：静止上下均等，滚动时朝前进方向偏。
-    #[test]
+    #[::core::prelude::v1::test]
     fn prefetch_window_leans_towards_the_scroll_direction() {
         let view = 800.;
         assert_eq!(Root::prefetch_window(0., view), (720., 720.));
@@ -23288,7 +25682,7 @@ mod tab_drag_tests {
     use super::Root;
 
     /// 标签换位的让位位移（FLIP）：被挤动的整段都留在旧位置，被拖的则交给跟手。
-    #[test]
+    #[::core::prelude::v1::test]
     fn slide_flip_keeps_pushed_tabs_in_place() {
         // [a,b,c] 把 a 拖到末尾 → [b,c,a]
         let shifts = Root::tab_slide_flip(&[1, 2, 3], &[2, 3, 1], 100., 1);
@@ -23304,7 +25698,7 @@ mod tab_drag_tests {
     }
 
     /// 换位判定全看「标签自己的左沿相对当前格」的偏差，跟指针绝对位置无关。
-    #[test]
+    #[::core::prelude::v1::test]
     fn drag_slot_only_flips_after_half_a_slot() {
         let (left, step, n) = (100., 100., 3);
         // 当前在第 1 格：左沿 = 100 + 100 = 200。
@@ -23325,7 +25719,7 @@ mod tab_drag_tests {
     }
 
     /// 拖第 0 个标签时「量到的左沿」会跟着自己走；换成记死的基准后必须稳定。
-    #[test]
+    #[::core::prelude::v1::test]
     fn drag_slot_is_immune_to_a_drifting_strip_left() {
         let (step, n) = (100., 3);
         // 按下时左沿是 100；拖到 180（标签左沿 180）→ 已经在第 1 格里。
@@ -23345,7 +25739,7 @@ mod drag_reorder_tests {
         items.iter().map(|(path, depth)| (PathBuf::from(path), *depth)).collect()
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn insertion_layout_excludes_source_and_opens_exactly_one_slot() {
         for from in 0..5 {
             for to in 0..5 {
@@ -23362,7 +25756,7 @@ mod drag_reorder_tests {
         assert_eq!(Root::insertion_layout(4, 3, 0), vec![Some(1), Some(2), Some(3), None]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn insertion_slot_uses_resting_row_middle() {
         let tops = [0., 40., 80., 120.];
         assert_eq!(Root::insertion_slot(&tops, 40., 10.), 0);
@@ -23371,7 +25765,7 @@ mod drag_reorder_tests {
         assert_eq!(Root::insertion_slot(&tops, 40., 200.), 4);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn release_inserts_at_the_same_slot_that_was_previewed() {
         for from in 0..5 {
             for to in 0..5 {
@@ -23388,7 +25782,7 @@ mod drag_reorder_tests {
         }
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn tree_slot_is_before_first_or_after_the_whole_previous_subtree() {
         use std::path::PathBuf;
         let rows = vec![
@@ -23422,7 +25816,7 @@ mod drag_reorder_tests {
         (target.parent, target.slot, target.drop_flat, target.nest)
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn tree_drop_target_handles_roots_siblings_and_parent_rows() {
         // 顶层根擦着另一个根的**上边缘** = 排到它前面；下边缘 = 排到它后面。
         let roots = tree_rows(&[("b", 0), ("c", 0)]);
@@ -23451,7 +25845,7 @@ mod drag_reorder_tests {
 
     /// 用户 2026-12-09：「一个文件夹无法拖到另外一个的子集」。
     /// 指针压在**名字**上 = 放进那个文件夹（真实移动），边缘才是并排。
-    #[test]
+    #[::core::prelude::v1::test]
     fn tree_name_band_nests_into_that_folder() {
         // 顶层根压在另一个根的名字上 → 放进它里面（以前只会顶层换顺序）。
         let roots = tree_rows(&[("b", 0), ("c", 0)]);
@@ -23473,7 +25867,7 @@ mod drag_reorder_tests {
     }
 
     /// 自己的父级 / 自己的子孙不能「放进」：前者等于没动，后者会成环。
-    #[test]
+    #[::core::prelude::v1::test]
     fn tree_nest_never_targets_own_parent_or_descendant() {
         let children = tree_rows(&[("alpha", 0), ("childB", 1)]);
         // 压在自己父级的名字上：退回「排到它的子项末尾」，nest 必须是 None。
@@ -23488,7 +25882,7 @@ mod drag_reorder_tests {
         assert_eq!(nest, None);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn folder_order_keeps_unknown_names_after_the_manual_order() {
         let mut kids = ["b", "a", "c"].map(std::path::PathBuf::from).to_vec();
         let order = vec!["c".to_string(), "a".to_string()];
@@ -23498,7 +25892,7 @@ mod drag_reorder_tests {
         assert_eq!(names, vec!["c", "a", "b"]);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn favorite_order_uses_full_paths_and_keeps_new_items_last() {
         let mut items = ["a/x", "b/x", "a/y"].map(std::path::PathBuf::from).to_vec();
         let order = vec!["a/y".to_string(), "b/x".to_string()];
@@ -23535,7 +25929,7 @@ mod drag_reorder_tests {
         ]
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn fav_row_shift_never_pushes_rows_above_the_slot_out_of_view() {
         // 槽位之前的行必须原地不动：往上挪会把最上面那行推出滚动容器外面。
         assert_eq!(Root::fav_row_shift(0, Some(2), PITCH), 0.);
@@ -23547,13 +25941,13 @@ mod drag_reorder_tests {
         assert_eq!(Root::fav_row_shift(5, None, PITCH), 0.);
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn fav_drop_flat_is_none_without_rows() {
         let source = fav_item("f1", "g1", 0, 1);
         assert!(Root::fav_drop_flat(&[], 0., PITCH, FavKind::Favorite, &source).is_none());
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn fav_drop_flat_puts_a_favorite_before_or_after_its_peer() {
         let rows = fav_compact_without_f1();
         let source = fav_item("f1", "g1", 0, 1);
@@ -23565,7 +25959,7 @@ mod drag_reorder_tests {
             Some(fav_target("g1", 1, 2, FavIntent::Sort)));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn fav_drop_flat_on_a_group_header_appends_to_that_group() {
         let rows = fav_compact_without_f1();
         let source = fav_item("f1", "g1", 0, 1);
@@ -23573,7 +25967,7 @@ mod drag_reorder_tests {
             Some(fav_target("g1", 1, 2, FavIntent::Sort)));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn fav_drop_flat_keeps_smart_rows_out_of_the_favorite_section() {
         let rows = fav_compact_without_f1();
         let favorite = fav_item("f1", "g1", 0, 1);
@@ -23589,7 +25983,7 @@ mod drag_reorder_tests {
             Some(fav_target("g1", 0, 2, FavIntent::Sort)));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn fav_drop_flat_nests_groups_by_name_and_sorts_them_by_the_row_edge() {
         // g1（顶层）→ f1 → g2（g1 的子分组）；g3（顶层）→ s1；g4（顶层）。
         let all = vec![
@@ -23637,7 +26031,7 @@ mod drag_reorder_tests {
             Some(fav_target("", 0, 2, FavIntent::Sort)));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn fav_drop_flat_below_the_last_row_targets_the_top_level() {
         // 指针落在最后一行下面 = 列表空白 = 「移出分组」，不能被夹到最后一行的容器里。
         let rows = fav_compact_without_f1();
@@ -23655,7 +26049,7 @@ mod drag_reorder_tests {
             Some(fav_target("", 1, 4, FavIntent::Sort)));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn fav_drop_flat_targets_the_top_level_for_loose_rows() {
         let rows = vec![fav_item("f1", "", 0, 0), fav_group("g1", 0, None, 0)];
         let smart = fav_smart("s1", "", 0, 0);
@@ -23670,7 +26064,7 @@ mod clone_name_tests {
     use super::Root;
 
     /// 克隆取名：第一次是「<原名> 副本」，重名就往后退到「副本2 / 副本3」。
-    #[test]
+    #[::core::prelude::v1::test]
     fn copy_name_never_collides() {
         let empty: Vec<String> = Vec::new();
         assert_eq!(Root::unique_copy_name("收藏", |c| empty.iter().any(|t| t == c)), "收藏 副本");
@@ -23687,14 +26081,14 @@ mod canvas_favorite_tests {
     use crate::backend::SmartFolder;
 
     /// 画布条目显示的是画布名（去 `.cubby-canvas` 扩展名），不是带后缀的文件名。
-    #[test]
+    #[::core::prelude::v1::test]
     fn canvas_favorite_name_strips_the_canvas_extension() {
         assert_eq!(canvas_favorite_name(std::path::Path::new("F:/素材/我的画布.cubby-canvas")), "我的画布");
         assert_eq!(canvas_favorite_name(std::path::Path::new("F:/素材/分镜 v2.cubby-canvas")), "分镜 v2");
     }
 
     /// 画布收藏容器 = 名为「画布」且图标是 canvas 的智能文件夹；普通「画布」或别的 canvas 图标不算。
-    #[test]
+    #[::core::prelude::v1::test]
     fn canvas_favorite_container_is_identified_by_name_and_icon() {
         let canvas = SmartFolder { name: "画布".into(), items: vec![], group: None, icon: Some("canvas".into()) };
         assert!(is_canvas_favorite(&canvas));
@@ -23702,5 +26096,38 @@ mod canvas_favorite_tests {
         assert!(!is_canvas_favorite(&ordinary));
         let other = SmartFolder { name: "素材".into(), items: vec![], group: None, icon: Some("canvas".into()) };
         assert!(!is_canvas_favorite(&other));
+    }
+}
+
+struct SizeFields {
+    inputs:[Entity<TextInput>;2],
+    mode:u8, small:bool,
+    _watch:Vec<Subscription>,
+}
+impl SizeFields {
+    fn new(w:u32,h:u32,dark:bool,cx:&mut Context<Root>)->Self {
+        let inputs=[("宽",w),("高",h)].map(|(label,n)|cx.new(|cx|{
+            let mut field=TextInput::new(label,cx);
+            field.dark=dark;field.height=26.;field.font_size=12.;
+            field.set(n.to_string(),cx);field
+        }));
+        let watch=inputs.iter().map(|f|cx.observe(f,|_,_,cx|cx.notify())).collect();
+        Self{inputs,mode:0,small:false,_watch:watch}
+    }
+    fn row(&self)->Div {
+        div().flex().items_center().gap(px(6.)).child("宽").child(div().w(px(76.)).child(self.inputs[0].clone()))
+          .child("× 高").child(div().w(px(76.)).child(self.inputs[1].clone())).child("px")
+    }
+    fn set(&self,w:u32,h:u32,cx:&mut Context<Root>){
+        for (f,n) in self.inputs.iter().zip([w,h]) {f.update(cx,|field,cx|field.set(n.to_string(),cx));}
+    }
+    fn values(&self,cx:&App)->Option<(u32,u32)> {
+        let get=|i:usize| self.inputs[i].read(cx).content.trim().parse::<u32>().ok().filter(|v|*v>0);
+        Some((get(0)?,get(1)?))
+    }
+    fn rule(&self,cx:&App)->Option<detail::Resize>{
+        let (width,height)=self.values(cx)?;
+        (width<=32768 && height<=32768 && width as u64*height as u64<=100_000_000)
+            .then_some(detail::Resize{width,height,mode:self.mode,shrink_only:self.small})
     }
 }

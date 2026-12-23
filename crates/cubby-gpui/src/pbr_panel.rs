@@ -21,6 +21,7 @@ pub(crate) struct PbrPanel {
     pub(crate) dragging: bool,
     last_pointer: Option<Point<Pixels>>,
     pub(crate) error: Option<String>,
+    tuning: serpent_model::MaterialTuning,
     ground: bool,
     exposure: f32,
     last_render: Instant,
@@ -34,7 +35,7 @@ impl PbrPanel {
         let camera = Camera::fit(&mesh.bounds());
         let environment = serpent_model::env::preset_environment(serpent_model::env::DEFAULT_PRESET);
         let env_index = environment.as_ref().and_then(|_| serpent_model::env::PRESETS.iter().position(|preset| preset.id == serpent_model::env::DEFAULT_PRESET));
-        Self { source, maps, mesh: Arc::new(mesh), camera, environment, env_index, exposure_drag: None, image: None, rx: None, dirty: true, dragging: false, last_pointer: None, error, ground: false, exposure: 1.0, last_render: Instant::now() - Duration::from_secs(1) }
+        Self { source, maps, mesh: Arc::new(mesh), camera, environment, env_index, exposure_drag: None, image: None, rx: None, dirty: true, dragging: false, last_pointer: None, error, tuning: Default::default(), ground: false, exposure: 1.0, last_render: Instant::now() - Duration::from_secs(1) }
     }
     fn rebuild(&mut self) {
         let mut mesh = sphere(64, 40);
@@ -73,11 +74,11 @@ impl PbrPanel {
             self.dirty = false;
             self.last_render = Instant::now();
             let mesh = self.mesh.clone(); let camera = self.camera; let env = self.environment.clone();
-            let ground = self.ground; let exposure = self.exposure;
+            let ground = self.ground; let exposure = self.exposure; let tuning = self.tuning;
             let (tx, rx) = mpsc::channel(); self.rx = Some(rx);
             std::thread::spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let options = RenderOptions { width: 800, height: 640, camera, mode: DisplayMode::Pbr, environment: env.as_deref(), env_background: true, background: [28, 30, 34], ground, exposure, tuning: Default::default() };
+                    let options = RenderOptions { width: 800, height: 640, camera, mode: DisplayMode::Pbr, environment: env.as_deref(), env_background: true, background: [28, 30, 34], ground, exposure, tuning };
                     model_gpu::render(&mesh, &options).unwrap_or_else(|| serpent_model::render(&mesh, &options))
                 })).map_err(|_| "材质球渲染失败".to_string());
                 let _ = tx.send(result);
@@ -186,6 +187,7 @@ impl Root {
     fn pbr_slot(&mut self, kind: TextureKind, cx: &mut Context<Self>) -> Stateful<Div> {
         let pal = self.pal();
         let Some(pbr) = &self.pbr_state.pbr else { return div().id("pbr-slot-empty") };
+        let tuning = pbr.tuning;
         let path = pbr.maps.display_path(kind).map(Path::to_owned);
         let packed = pbr.maps.get(kind).is_none() && path.is_some();
         let name = path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "未找到匹配贴图".into());
@@ -218,6 +220,26 @@ impl Root {
         head = head.child(div().flex_1().min_w_0().text_size(px(10.)).text_color(rgb(if path.is_some() { pal.text } else { pal.weak })).child(if packed { format!("{name}（打包通道）") } else { name }));
         if path.is_some() {
             head = head.child(div().id(("pbr-clear", kind.index())).w(px(22.)).h(px(22.)).flex().items_center().justify_center().rounded(px(4.)).cursor_pointer().text_color(rgb(pal.weak)).hover(move |s| s.bg(rgb(pal.hover)).text_color(rgb(pal.danger))).on_click(cx.listener(move |s, _, _, cx| { if let Some(pbr) = &mut s.pbr_state.pbr { pbr.clear(kind); } cx.notify(); })).child("×"));
+        }
+        if kind == TextureKind::Normal {
+            let mut buttons = div().flex().gap(px(4.));
+            for (id,label,active,green) in [
+                ("pbr-flip-g","反转 G",tuning.flip_normal_green,true),
+                ("pbr-build-z","重建蓝通道",tuning.reconstruct_normal_z,false)
+            ] {
+                buttons = buttons.child(self.button(id,crate::i18n::tr(label))
+                    .bg(rgb(if active {pal.active} else {pal.widget}))
+                    .text_color(rgb(if active {pal.accent} else {pal.weak}))
+                    .on_click(cx.listener(move |s,_,_,cx| {
+                        if let Some(p) = &mut s.pbr_state.pbr {
+                            if green { p.tuning.flip_normal_green = !active; }
+                            else { p.tuning.reconstruct_normal_z = !active; }
+                            p.dirty = true;
+                        }
+                        cx.notify();
+                    })));
+            }
+            return row.child(head).child(buttons);
         }
         row = row.child(head).child(div().text_size(px(9.5)).text_color(rgb(pal.weak)).child(if hovered { "松开替换此通道" } else { "拖入图片替换此通道" })); row
     }

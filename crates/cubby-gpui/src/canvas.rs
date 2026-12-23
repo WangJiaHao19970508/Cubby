@@ -37,6 +37,11 @@ fn default_width() -> f32 { 180. }
 /// 画布上的一张卡片。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CanvasItem {
+    /// Clipboard pixels travel inside the board. Only a short-lived preview uses a file.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub embedded_png: Option<std::sync::Arc<str>>,
+    #[serde(skip)]
+    preview: Option<std::sync::Arc<tempfile::TempPath>>,
     pub path: PathBuf,
     pub x: f32,
     pub y: f32,
@@ -55,8 +60,29 @@ pub struct CanvasItem {
 
 impl CanvasItem {
     pub fn new(path: PathBuf, x: f32, y: f32, w: f32) -> Self {
-        Self { path, x, y, w, rot: 0., flip_h: false, flip_v: false, z: 0 }
+        Self { embedded_png:None, preview:None, path, x, y, w, rot: 0., flip_h: false, flip_v: false, z: 0 }
     }
+    pub fn from_png(bytes:&[u8], x:f32, y:f32, w:f32) -> anyhow::Result<Self> {
+        use base64::Engine;
+        let mut item=Self::new(PathBuf::new(),x,y,w);
+        item.embedded_png=Some(base64::engine::general_purpose::STANDARD.encode(bytes).into());
+        item.materialize(bytes)?;
+        Ok(item)
+    }
+
+    fn materialize(&mut self, png:&[u8]) -> anyhow::Result<()> {
+        use std::io::Write;
+        anyhow::ensure!(png.starts_with(b"\x89PNG\r\n\x1a\n"),"嵌入图片格式无效");
+        let (w,h) = image::ImageReader::with_format(std::io::Cursor::new(png),image::ImageFormat::Png).into_dimensions()?;
+        anyhow::ensure!(u64::from(w)*u64::from(h)<=40_000_000,"图片超过 4000 万像素");
+        // Never use the path from an untrusted document as a write destination.
+        let mut f=tempfile::Builder::new().prefix("Cubby-").suffix(".png").tempfile()?;
+        f.write_all(png)?;
+        self.path=f.path().to_owned();
+        self.preview=Some(std::sync::Arc::new(f.into_temp_path()));
+        Ok(())
+    }
+
     /// 卡片在画布上的外框（按显示宽高比；旋转 90°/270° 时宽高互换）。
     pub fn rect(&self, aspect: f32, names: bool) -> (f32, f32, f32, f32) {
         let caption = if names { 20. } else { 0. };
@@ -189,14 +215,36 @@ pub fn save_doc(dir: &Path, key: &str, doc: &CanvasDoc) {
 /// 画布文件（`*.cubby-canvas`）：直接读写 `CanvasDoc`。
 pub fn load_file(path: &Path) -> anyhow::Result<CanvasDoc> {
     let text = std::fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&text)?)
+    use base64::Engine;
+    let mut doc:CanvasDoc=serde_json::from_str(&text)?;
+    for item in &mut doc.items {
+        if let Some(data)=item.embedded_png.as_deref() {
+            let bytes=base64::engine::general_purpose::STANDARD.decode(data)?;
+            item.materialize(&bytes)?;
+        }
+    }
+    Ok(doc)
 }
 
 pub fn save_file(path: &Path, doc: &CanvasDoc) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(doc)?)?;
+    let mut portable=doc.clone();
+    for (i,item) in portable.items.iter_mut().enumerate() {
+        if item.embedded_png.is_some() {
+            item.path=PathBuf::from(format!("clipboard-{}.png",i+1));
+        }
+    }
+    let dir=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut f=tempfile::NamedTempFile::new_in(dir)?;
+    {
+        use std::io::Write;
+        let mut writer=std::io::BufWriter::new(f.as_file_mut());
+        serde_json::to_writer(&mut writer,&portable)?;
+        writer.flush()?;
+    }
+    f.persist(path)?;
     Ok(())
 }
 
@@ -338,8 +386,21 @@ pub fn orient(mut pixels:image::RgbaImage, rot:f32, flip_h:bool, flip_v:bool) ->
 
 /// 把整块画布拼成一张 PNG（纯图，不带文件名）。
 pub fn export_png(pieces: &[ExportPiece], marks: &[crate::markup::Mark], dest: &Path) -> anyhow::Result<(u32, u32)> {
+    compose_png(pieces,marks,dest,false)
+}
+
+pub fn compose_png(pieces:&[ExportPiece], marks:&[crate::markup::Mark], dest:&Path, selection:bool) -> anyhow::Result<(u32,u32)> {
     if pieces.is_empty() && marks.is_empty() { anyhow::bail!("画布是空的"); }
-    let margin = 24.0f32;
+    if selection && pieces.len()==1 && marks.is_empty() {
+        let p=&pieces[0];
+        let image=if serpent_core::media::detect_media_type_for_file(&p.path)==serpent_core::MediaKind::Video {
+            serpent_media::frame::decode_video_frame_scaled(&p.path,0.,8192)?
+        } else { image::open(&p.path)? };
+        let image=orient(image.into_rgba8(),p.rot,p.flip_h,p.flip_v);
+        image.save_with_format(dest,image::ImageFormat::Png)?;
+        return Ok(image.dimensions());
+    }
+    let margin = if selection {0.} else {24.0f32};
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for p in pieces {
         x0 = x0.min(p.x);
@@ -360,7 +421,7 @@ pub fn export_png(pieces: &[ExportPiece], marks: &[crate::markup::Mark], dest: &
     let scale = (8192.0 / width.max(height)).min(2.0);
     let cw = (width * scale).round().max(1.) as u32;
     let ch = (height * scale).round().max(1.) as u32;
-    let mut canvas = image::RgbaImage::from_pixel(cw, ch, image::Rgba([22, 22, 22, 255]));
+    let mut canvas = image::RgbaImage::from_pixel(cw, ch, image::Rgba(if selection {[0;4]} else {[22,22,22,255]}));
     for piece in pieces {
         let rot90 = (piece.rot as i32).rem_euclid(180) == 90;
         // 旋转 90° 的卡片：rect 的宽高已经是转完的，解出来的原图要按「转前」尺寸缩放。
@@ -379,7 +440,7 @@ pub fn export_png(pieces: &[ExportPiece], marks: &[crate::markup::Mark], dest: &
     }
     if let Some(parent) = dest.parent() { std::fs::create_dir_all(parent)?; }
     crate::markup::paint_export(&mut canvas, marks, (margin-x0,margin-y0), scale)?;
-    canvas.save(dest)?;
+    canvas.save_with_format(dest,image::ImageFormat::Png)?;
     Ok((cw, ch))
 }
 

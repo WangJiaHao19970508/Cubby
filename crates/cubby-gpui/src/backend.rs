@@ -58,13 +58,13 @@ pub fn read_dir(path: &Path) -> Result<Vec<Entry>> {
         let item = item?;
         let name = item.file_name();
         let name = name.to_string_lossy();
-        if name == "cubbydeletehome" || name == ".cubby-gpui-trash" { continue; }
+        if name == "cubbydeletehome" || name == ".cubby-gpui-trash" || is_sidecar_name(&name) { continue; }
         // 配置目录常常就建在素材库根下；露出来就会进去浏览→生成缩略图→写回自己。
         if is_config_path(&item.path()) { continue; }
         // 写盘的临时文件不能进列表：`.cubby-tmp-…tmp` 是现在用的，
         // `…cubby-tmp.jpg` 是 0.1.12 之前留下的 0 字节残留（拿它当条目会出现
         // 一张打不开的坏图，还会顶掉原图的封面）。
-        if name.starts_with(".cubby-tmp-") || name.contains(".cubby-tmp.") { continue; }
+        if name.starts_with(".cubby-tmp-") || (name.starts_with(".cubby-capture-") && name.ends_with(".part")) || name.contains(".cubby-tmp.") { continue; }
         if let Ok(entry) = Entry::read(item.path()) { entries.push(entry); }
     }
     sort_entries(&mut entries, SortKey::Name, false);
@@ -454,6 +454,8 @@ pub struct Settings {
     ///（用户 2026-11-22：「a 文件夹是瀑布流，b 文件夹是画布」）。
     #[serde(default)]
     pub layout_by_page: std::collections::HashMap<String, u8>,
+    /// 每页仅记录手动移动过的卡片。坐标为未缩放的看板坐标，最后移动的卡片排在上层。
+    pub wall_positions: std::collections::HashMap<String, std::collections::HashMap<PathBuf, (f32, f32, u64)>>,
     /// 上次用的水印参数（文字 / 图片、位置、大小、旋转、透明度）。
     #[serde(default)]
     pub watermark: Option<crate::watermark::Options>,
@@ -472,11 +474,17 @@ pub struct Settings {
     /// 来源链接：路径 → URL / 来源描述。
     #[serde(default)]
     pub sources: std::collections::HashMap<PathBuf, String>,
+    /// 启动时显示欢迎界面（默认开；欢迎页左下角「下次打开软件时候不再显示」与它联动）。
+    #[serde(default = "default_true")]
+    pub show_welcome: bool,
+    /// 系统托盘图标与「关闭到托盘常驻后台」（默认开；alias 兼容 0.1.351 的 corner_badge 键名）。
+    #[serde(default = "default_true", alias = "corner_badge")]
+    pub tray_icon: bool,
 }
 pub fn default_thumb_limit_mb() -> u32 { 2048 }
 pub fn default_folder_card() -> f32 { 100. }
 pub fn default_true() -> bool { true }
-impl Default for Settings { fn default() -> Self { Self { language: Default::default(), roots: vec![], favorites: vec![], smart: vec![], trash: vec![], dark: true, paper: false, list: false, volume: 0.8, muted: false, sidebar: 246., detail: 250., card: 150., show_subfolders: true, folder_cards: false, folder_card: default_folder_card(), show_name: true, show_dims: true, show_size: true, layout_mode: 0, show_folder_files: false, lut_reference: None, tags: Default::default(), folder_colors: Default::default(), folder_icons: Default::default(), group_colors: Default::default(), smart_colors: Default::default(), tree_split: 0.5, favorite_groups: vec![], fav_by_name: true, fav_desc: false, smart_last: None, thumb_limit_mb: default_thumb_limit_mb(), layout_by_page: Default::default(), scroll_by_path: Default::default(), manual_order: Default::default(), folder_order: Default::default(), fav_order: Default::default(), watermark: None, watermark_layers: vec![], watermark_presets: vec![], ratings: Default::default(), notes: Default::default(), sources: Default::default() } } }
+impl Default for Settings { fn default() -> Self { Self { language: Default::default(), roots: vec![], favorites: vec![], smart: vec![], trash: vec![], dark: true, paper: false, list: false, volume: 0.8, muted: false, sidebar: 246., detail: 250., card: 150., show_subfolders: true, folder_cards: false, folder_card: default_folder_card(), show_name: true, show_dims: true, show_size: true, layout_mode: 0, show_folder_files: false, lut_reference: None, tags: Default::default(), folder_colors: Default::default(), folder_icons: Default::default(), group_colors: Default::default(), smart_colors: Default::default(), tree_split: 0.5, favorite_groups: vec![], fav_by_name: true, fav_desc: false, smart_last: None, thumb_limit_mb: default_thumb_limit_mb(), layout_by_page: Default::default(), wall_positions: Default::default(), scroll_by_path: Default::default(), manual_order: Default::default(), folder_order: Default::default(), fav_order: Default::default(), watermark: None, watermark_layers: vec![], watermark_presets: vec![], ratings: Default::default(), notes: Default::default(), sources: Default::default(), show_welcome: true, tray_icon: true } } }
 // ---------------------------------------------------------------------------
 // 配置目录
 // ---------------------------------------------------------------------------
@@ -606,7 +614,90 @@ static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
 /// 临时文件名用的进程内序号（配合 pid 保证唯一）。
 static SETTINGS_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-pub struct Store { pub root: PathBuf, pub settings: Settings }
+/// 随文件夹走的元数据侧车文件名：和素材放在同一目录（移动盘 / 拷到别的电脑都会跟着走）。
+/// 用隐藏属性 + 本函数双重隐藏，Windows 资源管理器和 Cubby 列表/搜索里都看不到它。
+pub const SIDECAR_NAME: &str = ".cubby-meta.json";
+
+pub fn is_sidecar_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case(SIDECAR_NAME) || name.to_ascii_lowercase().starts_with(".cubby-meta.json.tmp")
+}
+
+fn set_sidecar_hidden(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        unsafe {
+            let _ = windows::Win32::Storage::FileSystem::SetFileAttributesW(
+                windows::core::PCWSTR(wide.as_ptr()),
+                windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    { let _ = path; }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct FileSidecarMeta {
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub rating: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+fn is_zero_u8(v: &u8) -> bool { *v == 0 }
+
+impl FileSidecarMeta {
+    fn is_empty(&self) -> bool {
+        self.rating == 0 && self.tags.is_empty() && self.note.is_empty() && self.source.is_empty()
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SidecarDoc {
+    #[serde(default = "default_sidecar_version")]
+    version: u32,
+    #[serde(default)]
+    files: std::collections::BTreeMap<String, FileSidecarMeta>,
+}
+fn default_sidecar_version() -> u32 { 1 }
+
+fn meta_for_path(settings: &Settings, p: &Path) -> FileSidecarMeta {
+    FileSidecarMeta {
+        rating: settings.ratings.get(p).copied().unwrap_or(0).min(5),
+        tags: settings.tags.get(p).cloned().unwrap_or_default(),
+        note: settings.notes.get(p).cloned().unwrap_or_default(),
+        source: settings.sources.get(p).cloned().unwrap_or_default(),
+    }
+}
+
+fn read_sidecar_map(dir: &Path) -> std::collections::BTreeMap<String, FileSidecarMeta> {
+    fs::read(dir.join(SIDECAR_NAME)).ok()
+        .and_then(|b| serde_json::from_slice::<SidecarDoc>(&b).ok())
+        .map(|d| d.files)
+        .unwrap_or_default()
+}
+
+#[derive(Default)]
+pub(crate) struct SidecarCache {
+    /// 目录 →（上次已知侧车文件的修改时间，上次已知的完整文件条目表）。
+    known: std::collections::HashMap<PathBuf, (Option<std::time::SystemTime>, std::collections::BTreeMap<String, FileSidecarMeta>)>,
+    last_read_check: Option<std::time::Instant>,
+    /// 首次侧车同步时把老的全局 settings 元数据镜像到目录侧车一次（只跑一次）。
+    mirrored_once: bool,
+    /// 不存在的目录（比如盘没插）：本进程内不再每次保存都 stat 一遍。
+    unavailable_dirs: std::collections::HashSet<PathBuf>,
+}
+
+pub struct Store {
+    pub root: PathBuf,
+    pub settings: Settings,
+    pub(crate) sidecars: std::sync::Mutex<SidecarCache>,
+}
 impl Store {
     pub fn open(root: PathBuf) -> Result<Self> {
         fs::create_dir_all(&root)?;
@@ -649,8 +740,8 @@ impl Store {
         // 目录画布（layout 4）已经下线：旧配置里的 4 归一成瀑布流，
         // 按页记录里的 4 直接丢掉，免得一进那个文件夹又跳回看不到入口的布局。
         if settings.layout_mode > 3 && settings.layout_mode != 5 { settings.layout_mode = 0; }
-        settings.layout_by_page.retain(|_, mode| *mode <= 3);
-        Ok(Self { root, settings })
+        settings.layout_by_page.retain(|_, mode| *mode <= 3 || *mode == 5);
+        Ok(Self { root, settings, sidecars: std::sync::Mutex::new(SidecarCache::default()) })
     }
     pub fn save(&self) -> Result<()> {
         // 串行化所有写者：唯一临时名只解决「字节交错」，两个写者各自 rename 仍会
@@ -682,8 +773,163 @@ impl Store {
             let _ = fs::remove_file(&temp);
             return Err(error).context("保存 GPUI 独立配置失败");
         }
+        // 同步写各素材所在目录的隐藏侧车文件（移动盘搬走不丢信息；只读目录写失败不影响主配置）。
+        if let Err(error) = self.save_sidecars_locked() {
+            eprintln!("写入同目录元数据文件失败：{error}");
+        }
         Ok(())
     }
+
+    /// 把指定目录下的 `.cubby-meta.json` 合并进内存 settings（只覆盖侧车里非空的字段）。
+    /// 按 mtime 缓存：同一份文件只读一次；外部改动或从别的电脑拷进来时 mtime 变了会自动重读。
+    pub fn load_sidecars_from_dirs(&mut self, dirs: &[PathBuf]) -> usize {
+        let mut cache = self.sidecars.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut changed = 0;
+        for dir in dirs {
+            let file = dir.join(SIDECAR_NAME);
+            let mtime = fs::metadata(&file).ok().and_then(|m| m.modified().ok());
+            if cache.known.get(dir).map(|(mt, _)| mt) == Some(&mtime) {
+                continue;
+            }
+            if mtime.is_none() {
+                cache.known.insert(dir.clone(), (None, std::collections::BTreeMap::new()));
+                continue;
+            }
+            let files = read_sidecar_map(dir);
+            for (name, fm) in &files {
+                if name.is_empty() || is_sidecar_name(name) { continue; }
+                let abs = dir.join(name);
+                if fm.rating > 0 {
+                    self.settings.ratings.insert(abs.clone(), fm.rating.min(5));
+                }
+                if !fm.tags.is_empty() {
+                    self.settings.tags.insert(abs.clone(), fm.tags.clone());
+                }
+                if !fm.note.is_empty() {
+                    self.settings.notes.insert(abs.clone(), fm.note.clone());
+                }
+                if !fm.source.is_empty() {
+                    self.settings.sources.insert(abs.clone(), fm.source.clone());
+                }
+            }
+            cache.known.insert(dir.clone(), (mtime, files));
+            changed += 1;
+        }
+        changed
+    }
+
+    /// 节流（2 秒一次）扫描当前列表条目的所在目录并读取侧车；返回是否有新加载了侧车文件。
+    pub fn sync_sidecars_for_entries(&mut self, entries: &[Entry]) -> bool {
+        {
+            let cache = self.sidecars.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.last_read_check.is_some_and(|t| t.elapsed().as_secs_f64() < 2.0) {
+                return false;
+            }
+        }
+        {
+            let mut cache = self.sidecars.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache.last_read_check = Some(std::time::Instant::now());
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for e in entries {
+            if let Some(parent) = e.path.parent() {
+                let d = parent.to_path_buf();
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                    if dirs.len() >= 128 { break; }
+                }
+            }
+        }
+        let changed = self.load_sidecars_from_dirs(&dirs) > 0;
+        let do_mirror = {
+            let mut cache = self.sidecars.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if cache.mirrored_once { false } else { cache.mirrored_once = true; true }
+        };
+        // 把老的全局 settings 元数据镜像一份到各素材目录侧车；必须在所有锁释放后执行，避免重入锁死。
+        if do_mirror {
+            let _ = self.save();
+        }
+        changed
+    }
+
+    /// 把所有 tags / ratings / notes / sources 写到各文件所在目录的隐藏 `.cubby-meta.json`。
+    /// 以相对文件名存储；不会清掉同目录里尚未出现在内存 settings 中的其他文件条目。
+    fn save_sidecars_locked(&self) -> Result<()> {
+        let mut seen: std::collections::HashMap<PathBuf, std::collections::HashSet<String>> = std::collections::HashMap::new();
+        let mut non_empty: std::collections::HashMap<PathBuf, std::collections::BTreeMap<String, FileSidecarMeta>> = std::collections::HashMap::new();
+        let mut candidates: std::collections::HashSet<&PathBuf> = std::collections::HashSet::new();
+        for k in self.settings.tags.keys()
+            .chain(self.settings.ratings.keys())
+            .chain(self.settings.notes.keys())
+            .chain(self.settings.sources.keys())
+        {
+            candidates.insert(k);
+        }
+        for p in candidates {
+            let Some(dir) = p.parent() else { continue };
+            if dir == self.root { continue; }
+            let Some(name) = p.file_name().map(|n| n.to_string_lossy().to_string()) else { continue };
+            if name.is_empty() || is_sidecar_name(&name) { continue; }
+            seen.entry(dir.to_path_buf()).or_default().insert(name.clone());
+            let fm = meta_for_path(&self.settings, p);
+            if !fm.is_empty() {
+                non_empty.entry(dir.to_path_buf()).or_default().insert(name, fm);
+            }
+        }
+        let mut cache = self.sidecars.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut all_dirs: std::collections::HashSet<PathBuf> = non_empty.keys().cloned().collect();
+        all_dirs.extend(seen.keys().cloned());
+        all_dirs.extend(cache.known.keys().cloned());
+
+        for dir in all_dirs {
+            if dir == self.root || cache.unavailable_dirs.contains(&dir) { continue; }
+            let empty_map = std::collections::BTreeMap::new();
+            let empty_seen = std::collections::HashSet::new();
+            let cur_non_empty = non_empty.get(&dir).unwrap_or(&empty_map);
+            let cur_seen = seen.get(&dir).unwrap_or(&empty_seen);
+
+            let base = cache.known.get(&dir).map(|(_, m)| m.clone()).unwrap_or_else(|| read_sidecar_map(&dir));
+            let mut target = base;
+            for (name, fm) in cur_non_empty {
+                target.insert(name.clone(), fm.clone());
+            }
+            for name in cur_seen {
+                if !cur_non_empty.contains_key(name) {
+                    target.remove(name);
+                }
+            }
+
+            let file = dir.join(SIDECAR_NAME);
+            let mtime_disk = fs::metadata(&file).ok().and_then(|m| m.modified().ok());
+            if let Some((mt_known, map_known)) = cache.known.get(&dir) {
+                if *mt_known == mtime_disk && *map_known == target {
+                    continue; // 内容没变化，跳过写盘
+                }
+            }
+            if target.is_empty() {
+                if file.exists() { let _ = fs::remove_file(&file); }
+                cache.known.insert(dir, (None, target));
+                continue;
+            }
+            if !dir.is_dir() {
+                cache.unavailable_dirs.insert(dir);
+                continue;
+            }
+            let doc = SidecarDoc { version: 1, files: target.clone() };
+            let bytes = serde_json::to_vec_pretty(&doc)?;
+            let seq = SETTINGS_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!(".cubby-meta.json.tmp-{}-{seq}", std::process::id()));
+            if let Err(e) = fs::write(&tmp, &bytes).and_then(|_| fs::rename(&tmp, &file)) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            set_sidecar_hidden(&file);
+            let new_mtime = fs::metadata(&file).ok().and_then(|m| m.modified().ok());
+            cache.known.insert(dir, (new_mtime, target));
+        }
+        Ok(())
+    }
+
     pub fn smart_add(&mut self,name: &str,path: Option<&Path>) -> Result<()> {
         let name=name.trim();if name.is_empty(){bail!("分组名称不能为空");}
         let old=self.settings.clone();
@@ -802,7 +1048,9 @@ impl Store {
         if fs::symlink_metadata(path)?.file_attributes() & 0x400 != 0 { bail!("暂不回收符号链接或目录联接，避免操作其目标"); }
         let original = fs::canonicalize(path)?;
         let config = fs::canonicalize(&self.root)?;
-        if config.starts_with(&original) || original.starts_with(&config) { bail!("不能回收配置目录及其祖先"); }
+        let inbox = config.join(crate::capture::FOLDER_NAME);
+        let asset = original != inbox && original.starts_with(&inbox);
+        if config.starts_with(&original) || (original.starts_with(&config) && !asset) { bail!("不能回收配置目录及其祖先"); }
         if original.components().any(|c| c.as_os_str() == ".cubby-gpui-trash") { bail!("条目已经在回收站"); }
         let parent = original.parent().context("不能回收磁盘根目录")?;
         let home = parent.join(".cubby-gpui-trash"); fs::create_dir_all(&home)?;
@@ -982,6 +1230,25 @@ pub fn tab_label(path: &Path) -> String { let name = path.file_name().unwrap_or(
 mod tests {
     use super::*;
 
+    #[test]
+    fn welcome_and_tray_icon_default_on_and_persist_off() {
+        let s = Settings::default();
+        assert!(s.show_welcome && s.tray_icon);
+        let mut parsed: Settings = serde_json::from_str("{}").unwrap();
+        assert!(parsed.show_welcome && parsed.tray_icon, "老配置缺字段时也要默认开启");
+
+        // 0.1.351 存过 corner_badge 的老配置要能无缝读进 tray_icon。
+        let legacy: Settings = serde_json::from_str(r#"{"corner_badge": false}"#).unwrap();
+        assert!(!legacy.tray_icon, "旧 corner_badge 字段应作为别名兼容");
+
+        parsed.show_welcome = false;
+        parsed.tray_icon = false;
+        let json = serde_json::to_string(&parsed).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert!(!back.show_welcome, "勾了下次不再显示后要落盘为 false");
+        assert!(!back.tray_icon, "托盘常驻关闭状态也要能保存");
+    }
+
     /// 多个写者并发 `save()`（UI 线程 + 后台文件任务各自持有的 `Store`）
     /// 不能把配置写坏，也不能留下临时文件。
     #[test]
@@ -1096,6 +1363,21 @@ mod tests {
     }
     #[test] fn favorite_purge_never_deletes_source() { let (root, mut s, p)=fixture(); s.favorite(&p).unwrap(); s.remove_link(&p,TrashKind::Favorite).unwrap(); let id=s.settings.trash[0].id.clone(); s.purge(&id).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"fixture-only"); assert!(s.settings.favorites.is_empty()); fs::remove_dir_all(root).unwrap(); }
     #[test] fn smart_purge_never_deletes_source() { let (root,mut s,p)=fixture(); s.settings.smart.push(SmartFolder{name:"测试".into(),items:vec![p.clone()],group:None,icon:None}); s.remove_link(&p,TrashKind::Smart("测试".into())).unwrap(); let id=s.settings.trash[0].id.clone(); s.purge(&id).unwrap(); assert!(p.exists()); fs::remove_dir_all(root).unwrap(); }
+    #[test]
+    fn download_asset_recycles_without_exposing_config() {
+        let (root,mut store,_)=fixture();
+        let inbox=store.root.join(crate::capture::FOLDER_NAME);
+        fs::create_dir_all(&inbox).unwrap();
+        let path=inbox.join("素材.png");
+        fs::write(&path,b"test").unwrap();
+        store.trash_file(&path).unwrap();
+        assert!(!path.exists());
+        assert!(store.trash_file(&inbox).is_err());
+        assert!(store.trash_file(&store.root.join("settings.json")).is_err());
+        store.restore(&store.settings.trash[0].id.clone()).unwrap();
+        assert_eq!(fs::read(path).unwrap(),b"test");
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test] fn file_roundtrip_and_collision() { let (root,mut s,p)=fixture(); s.trash_file(&p).unwrap(); assert!(!p.exists()); let id=s.settings.trash[0].id.clone(); fs::write(&p,b"collision").unwrap(); assert!(s.restore(&id).is_err()); assert_eq!(fs::read(&p).unwrap(),b"collision"); fs::remove_file(&p).unwrap(); s.restore(&id).unwrap(); assert_eq!(fs::read(&p).unwrap(),b"fixture-only"); assert!(s.settings.trash.is_empty()); fs::remove_dir_all(root).unwrap(); }
     #[test] fn link_restore_persists() { let (root,mut s,p)=fixture(); s.favorite(&p).unwrap(); s.remove_link(&p,TrashKind::Favorite).unwrap(); s.restore(&s.settings.trash[0].id.clone()).unwrap(); assert_eq!(Store::open(s.root.clone()).unwrap().settings.favorites,vec![p]); fs::remove_dir_all(root).unwrap(); }
     #[test] fn recursive_files_keep_nested_entries_without_directories(){let(root,_,_)=fixture();let deep=root.join("a/b");fs::create_dir_all(&deep).unwrap();fs::write(deep.join("deep.txt"),b"nested").unwrap();let files=descendant_files(&root.join("a"));assert_eq!(files.len(),1);assert_eq!(files[0].name,"deep.txt");assert!(!files[0].dir);fs::remove_dir_all(root).unwrap();}
@@ -1313,5 +1595,91 @@ mod capture_folder_tests {
         let reopened = Store::open(root.join("config")).unwrap();
         assert_eq!(reopened.settings.favorites.len(), 1);
         let _ = fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod sidecar_tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_hides_from_read_dir_and_survives_folder_move() {
+        let root = std::env::temp_dir().join(format!("cubby-sidecar-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cfg1 = root.join("cfg1");
+        let folder_a = root.join("diskA").join("素材包");
+        fs::create_dir_all(&folder_a).unwrap();
+        fs::write(folder_a.join("mamin.mp4"), b"video-a").unwrap();
+        fs::write(folder_a.join("cover.png"), b"png-a").unwrap();
+
+        let pa = folder_a.join("mamin.mp4");
+        {
+            let mut s = Store::open(cfg1.clone()).unwrap();
+            s.settings.ratings.insert(pa.clone(), 4);
+            s.settings.tags.insert(pa.clone(), vec!["场景".to_string(), "写实".to_string()]);
+            s.settings.notes.insert(pa.clone(), "首镜要用这版".to_string());
+            s.settings.sources.insert(pa.clone(), "https://example.com/a".to_string());
+            // 同目录另一个文件也打标签，验证不会互相覆盖。
+            s.settings.tags.insert(folder_a.join("cover.png"), vec!["封面".to_string()]);
+            s.save().unwrap();
+        }
+
+        // 侧车文件真实存在，但 read_dir（Cubby 列表/递归搜索入口）看不到它。
+        assert!(folder_a.join(SIDECAR_NAME).is_file(), "侧车文件应写入素材同目录");
+        let listed = read_dir(&folder_a).unwrap();
+        assert!(listed.iter().all(|e| e.name != SIDECAR_NAME), "Cubby 目录列表里不应出现侧车文件");
+        assert_eq!(listed.len(), 2);
+
+        // 模拟移动硬盘拔到别的盘（目录路径完全变了，但文件和隐藏侧车一起拷过去）。
+        let folder_b = root.join("diskB").join("搬走后的目录");
+        fs::create_dir_all(&folder_b).unwrap();
+        for name in ["mamin.mp4", "cover.png", SIDECAR_NAME] {
+            fs::copy(folder_a.join(name), folder_b.join(name)).unwrap();
+        }
+
+        // 在另一台电脑/全新配置（全局 settings.json 里完全没有这些信息）下打开新目录：
+        let mut fresh = Store::open(root.join("cfg2")).unwrap();
+        assert!(fresh.settings.ratings.is_empty());
+        let entries = read_dir(&folder_b).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(fresh.sync_sidecars_for_entries(&entries), "节流入口首次调用应读取到新目录侧车");
+        let pb = folder_b.join("mamin.mp4");
+        assert_eq!(fresh.settings.ratings.get(&pb).copied(), Some(4));
+        assert_eq!(fresh.settings.tags.get(&pb).cloned(), Some(vec!["场景".to_string(), "写实".to_string()]));
+        assert_eq!(fresh.settings.notes.get(&pb).map(String::as_str), Some("首镜要用这版"));
+        assert_eq!(fresh.settings.sources.get(&pb).map(String::as_str), Some("https://example.com/a"));
+        assert_eq!(fresh.settings.tags.get(&folder_b.join("cover.png")).cloned(), Some(vec!["封面".to_string()]));
+
+        // 清空 a 的备注后保存，侧车里 a 的 note 消失，但其他标签和别的文件仍在。
+        fresh.settings.notes.remove(&pb);
+        fresh.save().unwrap();
+        let on_disk = read_sidecar_map(&folder_b);
+        let fa = on_disk.get("mamin.mp4").expect("a.mp4 仍保留评分与标签");
+        assert_eq!(fa.note, "");
+        assert_eq!(fa.rating, 4);
+        assert!(on_disk.get("cover.png").is_some(), "另一文件标签不能被误删");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_sidecar_sync_mirrors_existing_global_metadata() {
+        let root = std::env::temp_dir().join(format!("cubby-sidecar-mirror-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let folder = root.join("素材");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("old.mp4"), b"x").unwrap();
+
+        let mut s = Store::open(root.join("cfg")).unwrap();
+        // 模拟旧版只存到全局 settings.json 的标签/评分（还没手动 save 过）。
+        let p = folder.join("old.mp4");
+        s.settings.ratings.insert(p.clone(), 3);
+        s.settings.tags.insert(p.clone(), vec!["旧标签".to_string()]);
+        let entries = read_dir(&folder).unwrap();
+        s.sync_sidecars_for_entries(&entries);
+        assert!(folder.join(SIDECAR_NAME).is_file(), "首次侧车同步应自动把旧元数据镜像到目录侧车");
+        assert_eq!(read_sidecar_map(&folder).get("old.mp4").map(|m| m.rating), Some(3));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

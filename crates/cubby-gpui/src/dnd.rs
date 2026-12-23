@@ -160,6 +160,7 @@ impl Root {
         }
         // 这次拖拽不会交给系统了（落到窗口里、或已被窗口过程交出去）：注销载荷。
         super::win::set_drag_payload(None);
+        self.grid_state.wall_drag = None;
         self.drag.drag_item = None;
         self.drag.drag_origin = None;
         self.drag.dragging = None;
@@ -578,6 +579,16 @@ impl Root {
         let click = self.drag.drag_item.clone();
         // 这次按下已经结算过了（拖放或点击），候选作废，免得下一次抬起又导航一次。
         self.drag.click_at = None;
+        // 留在同一块看板的文件拖放只改变卡片坐标，跨窗口和侧栏仍走文件投递。
+        if matches!(&target, DropTarget::None | DropTarget::Current(_) | DropTarget::Smart(_))
+            && self.grid_state.wall_drag.is_some()
+            && super::win::cursor_over_sibling_window(self.drag.drag_hwnd).is_none()
+            && self.commit_wall_drag(cx)
+        {
+            self.clear_item_drag();
+            cx.notify();
+            return;
+        }
         // 拖分组时，抬手事件往往还给的是**按下那一行**（GPUI 把 mouse_up 派给发起按下的元素），
         // 真正想去的落点记在 `drag_target` 里。否则「B 拖到 A 上」会被当成「B 放到 B 自己」。
         let target = match &dragging {
@@ -787,6 +798,9 @@ impl Root {
                 // 想要的结果相反。
                 if cx.has_active_drag() { s.drag.click_at = None; return; }
                 if s.drag.drag_item.is_some() || s.drag.dragging.is_some() {
+                    if s.grid_state.wall_drag.is_some() && super::win::hwnd(w)==Some(s.drag.drag_hwnd) {
+                        s.drag.drag_position=Some(e.position);
+                    }
                     s.finish_item_drag(target.clone(), cx);
                     cx.stop_propagation();
                     return;

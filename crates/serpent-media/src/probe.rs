@@ -4,9 +4,11 @@
 //! 行包只带一个 exe），此时不该让整个视频导入失败。
 
 use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -507,11 +509,16 @@ pub fn probe(source: &Path) -> Result<MediaInfo, MediaError> {
             return Ok(cached);
         }
     }
-    let info = match probe_via_json(source) {
+    let mut info = match probe_via_json(source) {
         Ok(info) => info,
         Err(error) if matches!(error, MediaError::ToolMissing(_, _)) => probe_via_stderr(source)?,
         Err(error) => return Err(error),
     };
+    if info.duration_ms.filter(|ms| *ms > 0).is_none() && is_av_container(&info) {
+        if let Some(ms) = probe_duration_from_packets(source) {
+            info.duration_ms = Some(ms);
+        }
+    }
     if let Some(key) = key {
         if let Ok(mut cache) = memo().lock() {
             // 只是省重复探测，不需要多大；满了整批丢掉，比 LRU 简单也够用。
@@ -522,6 +529,80 @@ pub fn probe(source: &Path) -> Result<MediaInfo, MediaError> {
         }
     }
     Ok(info)
+}
+
+/// 是否值得为缺时长的文件做扫包回退：必须是真音视频容器，排除静态图片流（`image2` 等），
+/// 免得把单张图片算成几十毫秒的「视频」。
+fn is_av_container(info: &MediaInfo) -> bool {
+    if !info.has_video() && !info.has_audio() {
+        return false;
+    }
+    let format = info.container.as_deref().unwrap_or("");
+    format.split(',').any(|name| {
+        matches!(
+            name.trim(),
+            "matroska" | "webm" | "mov" | "mp4" | "m4a" | "mpegts" | "mpeg" | "ogg" | "flv" | "avi" | "asf" | "rm" | "3gp" | "3g2"
+        )
+    })
+}
+
+/// 容器没写 `Duration`（流式 WebM / 录制 MKV 常见：浏览器 MediaRecorder、OBS、
+/// `ffmpeg ... -live 1 -f webm pipe:1`）时，`format.duration` 与 `stream.duration` 都是空，
+/// 播放器会把时长当 0，时间显示「未知时长」且整条进度条不画。
+///
+/// 只解封装不解码地扫一遍包的 `pts_time + duration_time`，取最大结束时间当真实时长。
+/// 逐行读 stdout（内存 O(1)），stderr 丢弃避免管道缓冲写满导致死锁。
+fn probe_duration_from_packets(source: &Path) -> Option<i64> {
+    let ffprobe = super::locate::ffprobe().ok()?;
+    // 超大文件全量扫包会拖慢探测（卡片悬停在 UI 线程也会调 probe），超过 4 GiB 放弃回退。
+    if std::fs::metadata(source).ok().is_some_and(|m| m.len() > 4 * 1024 * 1024 * 1024) {
+        return None;
+    }
+    let mut child = command(&ffprobe)
+        .args(["-v", "error", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0"])
+        .arg(source)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let start = Instant::now();
+    let mut max_end = 0.0f64;
+    if let Some(stdout) = child.stdout.take() {
+        for (index, line) in BufReader::new(stdout).lines().enumerate() {
+            // 每 2048 行检查一次耗时，最多扫 8 秒止损；超时直接放弃，不返回半截的错误时长。
+            if index % 2048 == 0 && start.elapsed() > Duration::from_secs(8) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            let Ok(line) = line else { break };
+            if let Some(end) = packet_end_seconds(&line).filter(|end| end.is_finite()) {
+                if end > max_end {
+                    max_end = end;
+                }
+            }
+        }
+    }
+    let status = child.wait().ok()?;
+    (status.success() && max_end > 0.05).then(|| to_millis(max_end))
+}
+
+/// 一行 `pts_time,duration_time`（如 `"4.967000,0.033000"`）对应的包结束秒数。
+/// `pts` 缺失 / `N/A` 跳过该行；`duration_time` 缺失或为 `N/A` 时按 0 算。
+fn packet_end_seconds(line: &str) -> Option<f64> {
+    let mut fields = line.trim().split(',');
+    let pts: f64 = fields.next()?.trim().parse().ok()?;
+    if !pts.is_finite() {
+        return None;
+    }
+    let duration = fields
+        .next()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite() && *value > 0.0)
+        .unwrap_or(0.0);
+    Some(pts + duration)
 }
 
 /// 探测结果的记忆表。容量很小，够了：同一屏几十个文件在第一次打开时就填满了。
@@ -674,6 +755,87 @@ mod tests {
         let sar = parse_sample_aspect_from_line(anamorphic).unwrap();
         assert!((sar - 16.0 / 11.0).abs() < 0.001);
         assert_eq!(parse_sample_aspect_from_line("720x576 [SAR 1:1 DAR 5:4]"), None);
+    }
+
+    #[test]
+    fn packet_end_seconds_parses_pts_and_duration_safely() {
+        let near = |got: Option<f64>, want: f64| (got.unwrap() - want).abs() < 1e-6;
+        assert!(near(packet_end_seconds("4.967000,0.033000"), 5.0));
+        // 音频首包常有轻微负 pts，不能因此把时长算负。
+        assert!(near(packet_end_seconds("-0.007000,0.020000"), 0.013));
+        assert_eq!(packet_end_seconds("1.500000,N/A"), Some(1.5));
+        assert_eq!(packet_end_seconds("1.500000"), Some(1.5));
+        assert_eq!(packet_end_seconds("N/A,0.033000"), None);
+        assert_eq!(packet_end_seconds("nan,0.033000"), None);
+        assert_eq!(packet_end_seconds("inf,0.033000"), None);
+        assert_eq!(packet_end_seconds(""), None);
+    }
+
+    #[test]
+    fn packet_duration_fallback_only_for_av_containers() {
+        let webm = MediaInfo { container: Some("matroska,webm".into()), video_codec: Some("vp9".into()), ..MediaInfo::default() };
+        assert!(is_av_container(&webm));
+        let mp4 = MediaInfo { container: Some("mov,mp4,m4a,3gp,3g2,mj2".into()), audio_codec: Some("aac".into()), ..MediaInfo::default() };
+        assert!(is_av_container(&mp4));
+        // PNG/JPEG 在 ffprobe 里也是一条 codec_type=video 的流，但没有时长是正常且应该的。
+        let png = MediaInfo { container: Some("png_pipe".into()), video_codec: Some("png".into()), width: Some(64), height: Some(64), ..MediaInfo::default() };
+        assert!(!is_av_container(&png));
+        let image2 = MediaInfo { container: Some("image2".into()), video_codec: Some("mjpeg".into()), ..MediaInfo::default() };
+        assert!(!is_av_container(&image2));
+        assert!(!is_av_container(&MediaInfo::default()));
+    }
+
+    /// 流式 WebM（`-live 1` 写出、容器无 Duration / Cues）在 `probe()` 后必须拿到真实时长，
+    /// 而原本就写了 Duration 的普通 WebM 不能被回退改动。
+    #[test]
+    fn streaming_webm_without_container_duration_recovers_duration() {
+        let (Ok(ffmpeg), Ok(ffprobe)) = (crate::locate::ffmpeg(), crate::locate::ffprobe()) else {
+            eprintln!("跳过流式 WebM 集成测试（未安装 ffmpeg/ffprobe）");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let make = |name: &str, live: bool| {
+            let path = dir.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            let mut cmd = command(&ffmpeg);
+            cmd.args([
+                "-nostdin", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30:duration=4",
+                "-an", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "300k", "-y",
+            ]);
+            if live {
+                cmd.args(["-live", "1"]);
+            }
+            cmd.args(["-f", "webm"]).arg(&path).stdout(Stdio::from(file));
+            let output = cmd.output().unwrap();
+            assert!(output.status.success(), "ffmpeg 生成失败：{}", String::from_utf8_lossy(&output.stderr));
+            path
+        };
+
+        let stream_path = make("stream_no_duration.webm", true);
+        // 先确认夹具本身确实复现了「容器不带 Duration」的前提（直连 JSON 探测不过回退）。
+        let raw_json = probe_via_json(&stream_path).unwrap();
+        assert_eq!(raw_json.duration_ms, None, "测试前提失效：-live 1 生成的 webm 居然自带了 duration");
+
+        // ffprobe 直接读包末尾也应接近 4 秒。
+        let packets = command(&ffprobe)
+            .args(["-v", "error", "-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0"])
+            .arg(&stream_path)
+            .output()
+            .unwrap();
+        let csv = String::from_utf8_lossy(&packets.stdout);
+        let max_end = csv.lines().filter_map(packet_end_seconds).fold(0.0f64, f64::max);
+        assert!((max_end - 4.0).abs() < 0.15, "包末尾时间 {max_end} 应接近 4s");
+
+        let info = probe(&stream_path).unwrap();
+        let ms = info.duration_ms.expect("流式 WebM 回退后应有 duration_ms");
+        assert!((3800..=4300).contains(&ms), "回退时长 {ms}ms 应接近 4000ms");
+        assert!(info.has_video());
+
+        let normal_path = make("normal_duration.webm", false);
+        let normal_info = probe(&normal_path).unwrap();
+        let normal_ms = normal_info.duration_ms.expect("普通 WebM 本来就有 duration_ms");
+        assert!((3800..=4300).contains(&normal_ms), "普通 WebM 时长 {normal_ms}ms 不应偏离 4000ms");
     }
 
     #[test]

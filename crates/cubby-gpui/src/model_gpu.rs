@@ -183,8 +183,11 @@ fn vs_mesh(v: VIn) -> VOut {
 
 fn sample_spec(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     let layers = i32(frame.misc.w);
-    let idx = clamp(i32(round(roughness * f32(layers - 1))), 0, layers - 1);
-    return textureSampleLevel(env_spec_tex, env_samp, env_uv(dir), idx, 0.0).rgb;
+    let lod = clamp(roughness, 0., 1.) * f32(layers - 1);
+    let idx = i32(lod);
+    let a = textureSampleLevel(env_spec_tex, env_samp, env_uv(dir), idx, 0.0).rgb;
+    let b = textureSampleLevel(env_spec_tex, env_samp, env_uv(dir), min(idx+1,layers-1), 0.0).rgb;
+    return mix(a,b,fract(lod));
 }
 
 @fragment
@@ -192,8 +195,9 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     let solid = frame.display.y > 0.5;
     let channel = i32(frame.display.x);
     var base = select(obj.base.rgb, frame.tint.rgb, frame.tint.w > 0.5);
+    let albedo = textureSample(albedo_tex, albedo_samp, i.uv).rgb;
     if (u32(obj.params.y) % 2u == 1u) {
-        base *= textureSample(albedo_tex, albedo_samp, i.uv).rgb;
+        base *= albedo;
     }
     var metallic = select(obj.base.a, frame.factors.x, frame.factors.x >= 0.);
     var rough = select(obj.params.x, frame.factors.y, frame.factors.y >= 0.);
@@ -219,7 +223,9 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     var local_normal = vec3<f32>(0., 0., 1.);
     if (has_normal && !solid) {
         let sampled = textureSample(normal_tex, albedo_samp, i.uv).rgb * 2.0 - 1.0;
-        let scaled = vec3<f32>(sampled.xy * frame.factors.z, sampled.z);
+        // Unused w lanes carry normal-map convention and two-channel decoding.
+        let z = select(sampled.z, sqrt(max(0., 1. - dot(sampled.xy, sampled.xy))), frame.up.w > 0.5);
+        let scaled = vec3<f32>(sampled.x * frame.factors.z, sampled.y * frame.right.w * frame.factors.z, z);
         if (dot(scaled, scaled) > 1e-6) { local_normal = normalize(scaled); }
         let axis = i.tangent.xyz - n * dot(n, i.tangent.xyz);
         if (dot(axis, axis) > 1e-8 && abs(i.tangent.w) > 0.0001) {
@@ -240,6 +246,12 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
         case 8: { return vec4<f32>(local_normal * 0.5 + 0.5, 1.); }
         default: {}
     }
+    if (frame.display.w > 0.5) { return vec4<f32>(base + emission, 1.); }
+    // Only colour maps use the display transfer curve. Factors and data maps are linear.
+    if (!solid && u32(obj.params.y) % 2u == 1u) {
+        let tint = select(obj.base.rgb, frame.tint.rgb, frame.tint.w > 0.5);
+        base = tint * pow(albedo,vec3<f32>(2.2));
+    }
     let ndv = clamp(dot(n, v), 0.0, 1.0);
     let fresnel = 0.04 + 0.96 * pow(1.0 - ndv, 5.0);
     let spec_tint = mix(vec3<f32>(0.04), base, vec3<f32>(metallic));
@@ -248,11 +260,11 @@ fn fs_mesh(i: VOut) -> @location(0) vec4<f32> {
     var color = vec3<f32>(0.0);
     if (frame.misc.y > 0.5) {
         let irr = textureSampleLevel(env_irr_tex, env_samp, env_uv(n), 0.0).rgb;
-        color = color + irr * base * kd * ao;
-        let r = reflect(-v, n);
-        let spec = sample_spec(r, rough);
-        let strength = fresnel * (1.0 - rough * 0.85);
-        color = color + spec * spec_tint * (1.0 + strength * 3.0);
+        let spec = sample_spec(reflect(-v, n), rough);
+        let grazing = pow(1.0 - ndv, 5.0) * (1.0 - rough) * (1.0 - rough);
+        let f = mix(spec_tint, vec3<f32>(1.), grazing);
+        let diffuse = irr * base * kd * (vec3<f32>(1.) - f);
+        color = (diffuse + spec * f * (1. - 0.72 * rough * rough)) * ao;
     } else {
         // 没有环境光时的三点光，常数与 CPU 版逐字一致。
         let key = normalize(vec3<f32>(0.4, 0.72, 0.55));
@@ -733,10 +745,10 @@ impl Gpu {
         let frame = FrameUniform {
             tint: [tint[0], tint[1], tint[2], f32::from(t.base_color.is_some())],
             factors: [t.metallic.unwrap_or(-1.), t.roughness.unwrap_or(-1.), t.normal_strength.unwrap_or(1.), t.ao_strength.unwrap_or(1.)],
-            display: [opts.mode.channel() as f32, f32::from(opts.mode.shaded()), t.emission_strength.unwrap_or(1.), 0.],
+            display: [opts.mode.channel() as f32, f32::from(opts.mode.shaded()), t.emission_strength.unwrap_or(1.), f32::from(t.unlit)],
             eye: [basis.eye[0], basis.eye[1], basis.eye[2], (opts.camera.distance * 0.005).max(1e-6)],
-            right: [basis.right[0], basis.right[1], basis.right[2], 0.0],
-            up: [basis.up[0], basis.up[1], basis.up[2], 0.0],
+            right: [basis.right[0], basis.right[1], basis.right[2], if t.flip_normal_green { -1. } else { 1. }],
+            up: [basis.up[0], basis.up[1], basis.up[2], f32::from(t.reconstruct_normal_z)],
             forward: [basis.forward[0], basis.forward[1], basis.forward[2], 0.0],
             screen: [width as f32, height as f32, tan_half, aspect],
             ground: [bounds.min[1], center[0], center[2], extent],
@@ -895,7 +907,7 @@ impl Gpu {
     }
 
     fn ensure_env(&mut self, env: Option<&Environment>) {
-        let key = env.map(|env| env as *const Environment as usize);
+        let key = env.map(Environment::id);
         if self.env_key == key {
             return;
         }
@@ -1681,6 +1693,12 @@ mod tests {
         opts.tuning.normal_strength = Some(0.);
         check(&mesh, &opts, [128,128,255]);
         opts.tuning.normal_strength = None;
+        mesh.materials[0].normal.as_mut().unwrap().pixels = vec![128,204,0,255];
+        mesh.touch();
+        opts.tuning.reconstruct_normal_z = true;
+        check(&mesh, &opts, [128,204,230]);
+        opts.tuning.flip_normal_green = true;
+        check(&mesh, &opts, [128,51,230]);
         mesh.uvs.clear();
         mesh.touch();
         check(&mesh, &opts, [128,128,255]);

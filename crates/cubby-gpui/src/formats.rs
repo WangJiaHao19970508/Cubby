@@ -180,6 +180,13 @@ pub static GROUPS: &[Group] = &[
         viewer: ViewerKind::Image,
     },
     Group {
+        id: "cubby.substance",
+        exts: &["sbsar"],
+        kinds: &[],
+        render: crate::substance::thumbnail,
+        viewer: ViewerKind::Image,
+    },
+    Group {
         id: "cubby.texture",
         // OIIO 的 tiled 纹理：`.tx` 本质是分块 TIFF（HDR 时是分块 EXR），
         // 常见 4K/8K。`image` crate 不认它的 YCbCr 色彩模型，交给 FFmpeg 解码，

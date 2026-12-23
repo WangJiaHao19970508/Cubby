@@ -12,7 +12,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
@@ -907,7 +907,7 @@ static VIDEO_SERIAL: AtomicU64 = AtomicU64::new(0);
 pub fn apply_video(
     source: &Path,
     layers: &Layers,
-    cancel: &Arc<AtomicBool>,
+    cancel: &Arc<crate::control::Control>,
     progress: &Sender<Event>,
 ) -> Result<PathBuf, String> {
     let options = layers.options.first().ok_or("没有水印图层")?;
@@ -954,8 +954,8 @@ pub fn apply_video(
         .arg("-i").arg(source)
         .args(["-loop", "1", "-i"]).arg(&sprite_path)
         .arg("-filter_complex")
-        .arg(format!("[0:v][1:v]overlay={overlay_x}:{overlay_y}:format=auto"))
-        .args(["-map", "0:v:0", "-map", "0:a?", "-shortest"]);
+        .arg(format!("[0:v:0][1:v:0]overlay={overlay_x}:{overlay_y}:format=auto:shortest=1[marked]"))
+        .args(["-map", "[marked]", "-map", "0:a?"]);
     if ext == "webm" {
         command.args(["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus", "-b:a", "128k"]);
     } else {
@@ -971,6 +971,8 @@ pub fn apply_video(
     })?;
     let total_seconds = info.duration_ms.unwrap_or(0) as f64 / 1000.0;
     let progress_tx = progress.clone();
+    #[cfg(windows)]
+    let _monitor = crate::control::monitor(&child,cancel);
     let stdout = child.stdout.take();
     let reader = stdout.map(|stdout| {
         std::thread::spawn(move || {
@@ -984,7 +986,7 @@ pub fn apply_video(
         })
     });
     let status = loop {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.cancelled() {
             let _ = child.kill();
             let _ = child.wait();
             break None;
@@ -1045,13 +1047,13 @@ pub enum Event {
 }
 
 /// 起一个批量任务，返回进度通道。`cancel` 置位就停在当前项之后。
-pub fn spawn(files: Vec<PathBuf>, layer_options: Vec<Options>, cancel: Arc<AtomicBool>) -> Receiver<Event> {
+pub fn spawn(files: Vec<PathBuf>, layer_options: Vec<Options>, cancel: Arc<crate::control::Control>) -> Receiver<Event> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         // 字体和 logo 一批只加载一次：500 张图重复解 logo 纯属浪费。
         let layers = Layers::load(layer_options);
         for (index, file) in files.iter().enumerate() {
-            if cancel.load(Ordering::Relaxed) {
+            if !cancel.wait() {
                 break;
             }
             let name = file.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
@@ -1061,6 +1063,7 @@ pub fn spawn(files: Vec<PathBuf>, layer_options: Vec<Options>, cancel: Arc<Atomi
             } else {
                 apply_file_layers(file, &layers).map(|_| ())
             };
+            if cancel.cancelled() && result.is_err() {break;}
             if let Err(error) = result {
                 let _ = tx.send(Event::Failed(format!("{name}：{error}")));
             }
@@ -1282,7 +1285,7 @@ mod tests {
         options.size = 0.12;
         options.rotation = 18.0;
         options.position = (0.5, 0.5);
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(crate::control::Control::default());
         let (tx, _rx) = channel();
         let layers = Layers::load(vec![options]);
         let output = apply_video(&source, &layers, &cancel, &tx).expect("视频水印失败");
@@ -1292,6 +1295,17 @@ mod tests {
         let info = serpent_media::probe::probe(&output).expect("输出应能探测");
         assert!(info.has_video());
         assert!(info.has_audio(), "原视频的音轨应保留");
+        let probe = Command::new(serpent_media::ffprobe().unwrap())
+            .args(["-v","error","-select_streams","v","-show_entries","stream=index","-of","csv=p=0"])
+            .arg(&output).output().unwrap();
+        assert!(probe.status.success());
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).lines().count(), 1);
+        let frame = dir.path().join("capture.png");
+        serpent_media::frame::save_video_frame(&output, 0.5, &frame).unwrap();
+        let rgba = image::open(frame).unwrap().to_rgba8();
+        assert_eq!(rgba.dimensions(), (320,180));
+        assert!(rgba.pixels().filter(|p| p[0] > 65 && p[1] > 65).count() > 50,
+            "截帧应包含文字水印，不能只有深蓝底色");
         let _ = std::fs::remove_dir_all(dir.path());
     }
 

@@ -1,5 +1,5 @@
 // Cubby 网页素材抓取 —— 后台 Service Worker
-// 负责：右键菜单、把抓取请求 POST 给本机 Cubby（127.0.0.1:41596）。
+// 负责：右键菜单、把抓取请求 POST 给本机 Cubby（127.0.0.1:41596）、读取 cookie。
 
 const DEFAULT_PORT = 41596;
 const PORT_TRIES = 10;
@@ -71,6 +71,16 @@ async function activeTab() {
     return tabs && tabs[0] ? tabs[0] : null;
   } catch (error) {
     return null;
+  }
+}
+
+async function cookieHeader(url) {
+  try {
+    const cookies = await chrome.cookies.getAll({ url });
+    if (!cookies || !cookies.length) return '';
+    return cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join('; ');
+  } catch (error) {
+    return '';
   }
 }
 
@@ -164,22 +174,27 @@ async function captureVideoFrameItem(item, tabId) {
     for (let attempt = 0; attempt < 3 && !shot; attempt += 1) {
       try {
         const info = await chrome.tabs.get(tab);
-        shot = await chrome.tabs.captureVisibleTab(info.windowId, { format: 'png' });
+        if (!info.active) break;
+        const candidate = await chrome.tabs.captureVisibleTab(info.windowId, { format: 'png' });
+        const current = await chrome.tabs.get(tab);
+        if (!current.active || current.windowId !== info.windowId) break;
+        shot = candidate;
       } catch (error) {
         shot = '';
         if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 560));
       }
     }
+    await chrome.tabs.sendMessage(tab, { type: 'cubby-restore-ui' }, { frameId }).catch(() => {});
     if (shot) {
       try {
-        const cropped = await chrome.tabs.sendMessage(tab, { type: 'cubby-crop-frame', dataUrl: shot, rect: frame.rect }, { frameId });
+        const cropped = await chrome.tabs.sendMessage(tab, { type: 'cubby-crop-frame', dataUrl: shot, rect: frame.rect }, { frameId: 0 });
         if (cropped && cropped.ok) frame = cropped;
         else frame = { ok: false, error: (cropped && cropped.error) || '截取视频画面失败' };
       } catch (error) {
         frame = { ok: false, error: '截取视频画面失败' };
       }
     } else {
-      frame = { ok: false, error: '这个视频跨域，浏览器不允许读画面像素；请让播放器露在窗口里再试' };
+      frame = { ok: false, error: '请保持播放器可见，点一次浏览器工具栏的 Cubby 图标授权当前标签页，再点存帧' };
     }
   }
   if (!frame || !frame.ok) return { ok: false, error: (frame && frame.error) || '抓不到这个视频的当前帧' };
@@ -194,6 +209,14 @@ async function captureVideoFrameItem(item, tabId) {
 
 async function captureItem(item, tabId) {
   if (!item) return { ok: false, error: '没有可保存的内容' };
+  if (item.post) {
+    const { status, index } = item.post;
+    if (typeof status !== 'string' || !/^[1-9]\d{0,19}$/.test(status) ||
+        !Number.isInteger(index) || index < 1 || index > 4) return { ok: false, error: '无效的 X 视频' };
+    const result = await postJson('/api/item/addFromX', { status, index });
+    if (!result.ok && /未知接口|404/.test(result.error || '')) return { ok: false, error: '请将 Cubby 桌面版更新至 0.1.335 或以上' };
+    return result;
+  }
   const name = item.name || '';
   const kind = item.kind || 'auto';
 
@@ -230,7 +253,7 @@ async function captureItem(item, tabId) {
     const result = await blobToDataUrlInFrame(tab, item.frameId, blobUrl);
     if (!result.ok) {
       // blob 读不出字节 = MSE 流（分段喂给 MediaSource）：不报错，改抓当前帧。
-      if (item.videoId && kind === 'video') {
+      if (!item.fileOnly && item.videoId && kind === 'video') {
         const frame = await captureVideoFrameItem(item, tabId);
         if (frame && frame.ok) return { ...frame, note: '这个视频是分段流，已改存当前帧' };
       }
@@ -260,11 +283,26 @@ async function captureItem(item, tabId) {
     pageUrl: item.pageUrl || '',
     userAgent: navigator.userAgent,
   };
-
-
+  const cookie = await cookieHeader(url);
+  if (cookie) payload.cookie = cookie;
   const result = await postJson('/api/item/addFromURL', payload);
+  // Browser fallback is limited to the exact player selected by the user.
+  if (!result?.ok && kind === 'video' && /HTTP 403\b/.test(result?.error || '')) {
+    if (tabId && item.videoId) {
+      try {
+        const reply = await chrome.tabs.sendMessage(tabId,
+          { type: 'cubby-read-player', videoId: item.videoId, url },
+          { frameId: Number.isInteger(item.frameId) ? item.frameId : 0 });
+        if (reply?.ok && /^data:video\/[a-z0-9.+-]+;base64,/i.test(reply.dataUrl)) {
+          return await postJson('/api/item/addFromBase64', { name, kind, data: reply.dataUrl, mime: reply.mime });
+        }
+        if (reply?.error) return { ok: false, error: reply.error };
+      } catch { /* frame navigated or extension was reloaded */ }
+    }
+    return { ok: false, error: '服务器拒绝视频请求（403），请打开作品页刷新后重新播放，再点存视频' };
+  }
   // 直接下视频失败（防盗链 / 返回网页 / 其实是伪装的分段流）：退一步，把当前帧存成图。
-  if ((!result || !result.ok) && item.videoId && kind === 'video') {
+  if ((!result || !result.ok) && !item.fileOnly && item.videoId && kind === 'video') {
     const frame = await captureVideoFrameItem(item, tabId);
     if (frame && frame.ok) return { ...frame, note: '视频没能直接下载，已改存当前帧' };
   }
@@ -334,7 +372,7 @@ function setupMenus() {
       const root = {
         id: MENU_ROOT,
         title: '保存到 Cubby',
-        contexts: ['all'],
+        contexts: ['page', 'selection', 'link', 'editable', 'image', 'audio', 'frame'],
       };
       try { chrome.contextMenus.create(root, () => void chrome.runtime.lastError); } catch (error) { /* ignore */ }
     });
@@ -469,4 +507,3 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   return undefined;
 });
-

@@ -25,5 +25,3 @@
 
 # 锁文件按文本处理（便于 review 依赖变更）
 Cargo.lock text eol=lf
-
-*.hdr binary

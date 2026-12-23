@@ -92,7 +92,7 @@ pub(crate) fn bgra(mut image: image::RgbaImage) -> image::RgbaImage {
     for pixel in image.pixels_mut() { pixel.0.swap(0, 2); }
     image
 }
-fn single(image: DynamicImage, description: impl Into<String>, cancel: &AtomicBool) -> Result<Clip, String> {
+pub(crate) fn single(image: DynamicImage, description: impl Into<String>, cancel: &AtomicBool) -> Result<Clip, String> {
     check_cancel(cancel)?;
     let description = description.into();
     let (image, scaled) = fit_for_view(image);
@@ -382,6 +382,12 @@ fn load_inner(path: &Path, _scratch: &Path, cancel: &AtomicBool) -> Result<Loade
     let kind = serpent_core::media::detect_media_type_for_file(path);
     let ext = serpent_core::media::normalize_extension(&name);
     let view = crate::formats::viewer_kind(&ext, kind);
+    if ext=="sbsar" {return crate::substance::load(path,cancel);}
+    if matches!(ext.as_str(),"blend"|"blend1") {
+        let request=crate::formats::Request{path,kind,edge:1600,scratch:_scratch,id:"blend",full:true};
+        let image=crate::formats::render(&request).map_err(|_|"没有可用的 Blender 缩略图".to_owned())?;
+        return Ok(Loaded::Image(single(image,"Blender · 内嵌预览",cancel)?));
+    }
     // 视频 RAW（BRAW / R3D / ARX）归到视频分类，但**播放器解不了**：
     // 交给 ffprobe 只会给一句「无法识别」，说不清是缺 SDK 还是文件坏了。
     if serpent_core::media::is_raw_video_extension(&ext) {
@@ -448,6 +454,22 @@ fn load_inner(path: &Path, _scratch: &Path, cancel: &AtomicBool) -> Result<Loade
 mod tests {
     use super::*;
     fn stop() -> AtomicBool { AtomicBool::new(false) }
+    #[test]
+    fn blend_and_backup_use_embedded_preview() {
+        let dir=tempfile::tempdir().unwrap();
+        let mut bytes=b"BLENDER-v401TEST".to_vec();
+        bytes.extend(12u32.to_le_bytes());
+        bytes.extend([0;16]);
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend(1u32.to_le_bytes());
+        bytes.extend([23,42,55,255]);
+        for name in ["test.blend","test.blend1"] {
+            let path=dir.path().join(name);
+            std::fs::write(&path,&bytes).unwrap();
+            let Loaded::Image(clip)=load(&path,dir.path(),&stop()).unwrap() else {panic!()};
+            assert_eq!(clip.frames[0].get_pixel(0,0).0,[55,42,23,255]);
+        }
+    }
     #[test]
     fn still_image_retains_dimensions_orientation_pipeline_and_bgra() {
         let dir = tempfile::tempdir().unwrap();

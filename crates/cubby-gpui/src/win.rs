@@ -65,19 +65,43 @@ fn activate_existing_window() -> bool {
     if hwnd == 0 {
         return false;
     }
-    if unsafe { IsIconic(hwnd) } != 0 {
-        const SW_RESTORE: i32 = 9;
-        unsafe { ShowWindow(hwnd, SW_RESTORE) };
-    }
-    let foreground = unsafe { GetForegroundWindow() };
-    let foreground_thread = if foreground != 0 { unsafe { GetWindowThreadProcessId(foreground, std::ptr::null_mut()) } } else { 0 };
-    let me = unsafe { GetCurrentThreadId() };
-    let attached = foreground_thread != 0 && foreground_thread != me && unsafe { AttachThreadInput(foreground_thread, me, 1) } != 0;
-    unsafe { SetForegroundWindow(hwnd) };
-    if attached {
-        unsafe { AttachThreadInput(foreground_thread, me, 0) };
-    }
+    show_and_activate(hwnd);
     true
+}
+
+/// 把隐藏（托盘常驻）或最小化的主窗口重新显示并带到前台。
+pub fn show_and_activate(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        const SW_SHOW: i32 = 5;
+        const SW_RESTORE: i32 = 9;
+        // SW_SHOW 解除托盘隐藏（IsIconic 对隐藏窗口是 false，只判断最小化会叫不醒）。
+        ShowWindow(hwnd, SW_SHOW);
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        let foreground = GetForegroundWindow();
+        let foreground_thread = if foreground != 0 { GetWindowThreadProcessId(foreground, std::ptr::null_mut()) } else { 0 };
+        let me = GetCurrentThreadId();
+        let attached = foreground_thread != 0 && foreground_thread != me && AttachThreadInput(foreground_thread, me, 1) != 0;
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        if attached {
+            AttachThreadInput(foreground_thread, me, 0);
+        }
+    }
+    notify_resized(hwnd);
+    post_repaint(hwnd);
+}
+
+/// 隐藏主窗口但不销毁 HWND（最小化到系统托盘常驻后台）。
+pub fn hide_to_tray(hwnd: isize) {
+    if hwnd != 0 {
+        const SW_HIDE: i32 = 0;
+        unsafe { ShowWindow(hwnd, SW_HIDE); };
+    }
 }
 
 #[link(name = "kernel32")]
@@ -153,6 +177,7 @@ unsafe extern "system" {
     fn IsZoomed(h: isize) -> i32;
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32;
     fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    fn BringWindowToTop(hwnd: isize) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn EnumWindows(callback: unsafe extern "system" fn(isize, isize) -> i32, lparam: isize) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
@@ -392,8 +417,9 @@ thread_local! {
     static DRAG_HANDOFF: std::cell::Cell<Option<(usize, usize, bool)>> = const { std::cell::Cell::new(None) };
     /// 睡眠唤醒 / 最小化还原 / 长时间后台切回来：这些窗口需要重绘一次。
     static WAKE_WINDOWS: std::cell::RefCell<Vec<isize>> = const { std::cell::RefCell::new(Vec::new()) };
-    /// 最近一次真实绘制（`WM_PAINT`）的时间，用来判断「刚从长时间后台回来」。
-    static LAST_PAINT: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    // GPUI 0.2.2 在 SIZE_MINIMIZED 时 take 帧回调，重复消息会把暂存的回调覆盖为空。
+    static MINIMIZED: std::cell::RefCell<std::collections::HashSet<isize>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
 }
 
 /// 系统刚把哪些窗口叫醒（睡眠唤醒 / 还原 / 长时间后台切回）。读一次即清。
@@ -974,9 +1000,18 @@ unsafe extern "system" fn chrome_proc(hwnd: isize, msg: u32, wp: usize, lp: isiz
     const PBT_APMRESUMESUSPEND: usize = 0x0007;
     const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 
-    if msg == WM_PAINT {
-        LAST_PAINT.with(|slot| slot.set(Some(std::time::Instant::now())));
-    }
+    let restored = match msg {
+        WM_SIZE if wp == 1 => {
+            if !MINIMIZED.with(|set| set.borrow_mut().insert(hwnd)) { return 0; }
+            false
+        }
+        WM_SIZE if wp == 0 || wp == 2 => MINIMIZED.with(|set| set.borrow_mut().remove(&hwnd)),
+        WM_NCDESTROY => {
+            MINIMIZED.with(|set| set.borrow_mut().remove(&hwnd));
+            false
+        }
+        _ => false,
+    };
     // 看门狗的两个探针：任意消息证明消息循环在转，`WM_PAINT` 证明渲染管线在出帧。
     crate::watchdog::note_message();
     if msg == WM_PAINT {
@@ -989,14 +1024,11 @@ unsafe extern "system" fn chrome_proc(hwnd: isize, msg: u32, wp: usize, lp: isiz
     let woke = match msg {
         WM_POWERBROADCAST => wp == PBT_APMRESUMESUSPEND || wp == PBT_APMRESUMEAUTOMATIC,
         WM_SHOWWINDOW => wp == 1,
-        // 后台待久了才要：刚切走马上切回来的窗口，上一帧还在。
-        WM_ACTIVATEAPP => {
-            wp == 1
-                && LAST_PAINT.with(|slot| {
-                    slot.get()
-                        .map_or(true, |at| at.elapsed() > std::time::Duration::from_millis(1200))
-                })
-        }
+        WM_SIZE => restored,
+        // WM_PAINT 也可能来自辅助窗或最小化期间，不能据此跳过激活重绘。
+        WM_ACTIVATEAPP => wp != 0,
+        0x0006 /* WM_ACTIVATE */ => wp & 0xffff != 0 && wp >> 16 == 0,
+        0x0007 /* WM_SETFOCUS */ => true,
         _ => false,
     };
     if woke {
@@ -1206,6 +1238,18 @@ mod chrome_tests {
 
         unsafe { chrome_proc(hwnd, 0x0018, 0, 0) }; // WM_SHOWWINDOW 隐藏
         assert!(take_wake_windows().is_empty(), "隐藏不该触发");
+        for restore in [0, 2] {
+            unsafe {
+                chrome_proc(hwnd, WM_SIZE, 1, 0);
+                chrome_proc(hwnd, WM_SIZE, 1, 0);
+                chrome_proc(hwnd, WM_SIZE, restore, 0);
+            }
+            assert_eq!(take_wake_windows(), vec![hwnd]);
+            unsafe { chrome_proc(hwnd, WM_SIZE, 0, 0) };
+            assert!(take_wake_windows().is_empty(), "补发尺寸不能触发唤醒循环");
+        }
+        unsafe { chrome_proc(hwnd, 0x001c, 1, 0) };
+        assert_eq!(take_wake_windows(), vec![hwnd]);
         unsafe { chrome_proc(hwnd, 0x0218, 0x0004, 0) }; // PBT_APMSUSPEND
         assert!(take_wake_windows().is_empty(), "进入睡眠不该触发");
     }

@@ -45,10 +45,12 @@ pub const ICONS: &[(&str, &str)] = &[
     ("archive", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ><rect width="20" height="5" x="2" y="3" rx="1" /><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8" /><path d="M10 12h4" /></svg>"###),
     ("arrow-up", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>"###),
     ("box", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z" /><path d="m3.3 7 8.7 5 8.7-5" /><path d="M12 22V12" /></svg>"###),
+    ("bones", r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><path d="M59.264491 592.145336a128.496597 127.00978 0 1 0 256.993193 0 128.496597 127.00978 0 1 0-256.993193 0Z" fill="#22c55e"/><path d="M166.017888 758.240539s146.302706 3.901406 189.789105-144.601789c21.743199 25.406714 304.499942 410.36125 304.499942 410.36125z" fill="#22c55e"/><path d="M707.718527 127.03357a128.496597 127.00978 0 1 0 256.993193 0 128.496597 127.00978 0 1 0-256.993193 0Z" fill="#22c55e"/><path d="M674.568475 76.838657s-29.462748 141.687629 110.868904 209.97412C756.283889 303.536485 323.441979 511.36959 323.441979 511.36959z" fill="#22c55e"/></svg>"###),
     ("channels", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linejoin="round"><rect x="3" y="3" width="8" height="8" rx="1.2"/><rect x="13" y="3" width="8" height="8" rx="1.2"/><rect x="8" y="13" width="8" height="8" rx="1.2"/></svg>"###),
     ("canvas", r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><path d="M896 770.133333v-640h-384v-85.333333h-42.666667v85.333333H85.333333v640H42.666667v42.666667h312.746666L256 960.853333l35.84 23.466667 114.346667-170.666667H469.333333v170.666667h42.666667v-170.666667h59.733333l114.346667 170.666667 35.84-23.466667-98.986667-148.053333H938.666667v-42.666667z m-301.653333 0H386.56L384 768H128V170.666667h725.333333v597.333333z" fill="#ffffff"/><path d="M445.44 578.133333a65.706667 65.706667 0 0 1-12.8 0 48.64 48.64 0 0 1-38.826667-40.106666l-20.48-128a5.12 5.12 0 0 0-4.266666 0l-4.693334 2.986666L228.693333 554.666667l-30.72-29.44L331.946667 384a45.653333 45.653333 0 0 1 47.786666-17.066667 42.666667 42.666667 0 0 1 35.413334 36.266667l20.48 128a8.106667 8.106667 0 0 0 6.826666 5.546667 11.093333 11.093333 0 0 0 11.52-3.413334l85.333334-121.173333A61.866667 61.866667 0 0 1 597.333333 398.08a55.04 55.04 0 0 1 37.973334 37.546667l9.386666 33.706666a17.92 17.92 0 0 0 13.226667 11.946667 23.466667 23.466667 0 0 0 22.186667-4.693333l75.946666-67.84 28.16 32-75.52 67.84a66.56 66.56 0 0 1-62.72 13.653333 60.586667 60.586667 0 0 1-42.666666-42.666667l-9.386667-33.706666a14.506667 14.506667 0 0 0-8.96-8.106667 16.64 16.64 0 0 0-14.506667 2.133333L488.96 554.666667a52.48 52.48 0 0 1-43.52 23.466666z" fill="#ffffff"/></svg>"###),
     ("check", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5.5 5.5L20 6.5"/></svg>"###),
     ("chevron-down", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"###),
+    ("chevron-up", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></svg>"###),
     ("chevron-left", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg>"###),
     ("chevron-right", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"###),
     ("clipboard-paste", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ><path d="M15 2H9a1 1 0 0 0-1 1v2h8V3a1 1 0 0 0-1-1Z" /><path d="M8 4H6a2 2 0 0 0-2 2v15a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2h-2" /><path d="M12 10v6" /><path d="M9 13l3 3 3-3" /></svg>"###),
@@ -61,6 +63,9 @@ pub const ICONS: &[(&str, &str)] = &[
     ("files", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2Z"/><path d="M8 21h9a2 2 0 0 0 2-2V8"/></svg>"###),
     ("fit", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>"###),
     ("flip-h", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3"/><path d="M16 3h3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-3"/><path d="M12 2v2"/><path d="M12 8v2"/><path d="M12 14v2"/><path d="M12 20v2"/></svg>"###),
+    ("flip-v", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v3"/><path d="M3 16v3a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-3"/><path d="M2 12h2"/><path d="M8 12h2"/><path d="M14 12h2"/><path d="M20 12h2"/></svg>"###),
+    ("maximize", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/></svg>"###),
+    ("download", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>"###),
     // 全屏 / 退出全屏：四个斜向箭头（朝外 = 进全屏，朝内 = 退全屏）。
     // 不能借用 `fit`（四角折线）—— 那颗已经是「缩放到适合大小」，混用就分不出来了。
     ("fullscreen", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m21 21-6-6m6 6v-4.8m0 4.8h-4.8"/><path d="M3 16.2V21m0 0h4.8M3 21l6-6"/><path d="M21 7.8V3m0 0h-4.8M21 3l-6 6"/><path d="M3 7.8V3m0 0h4.8M3 3l6 6"/></svg>"###),
@@ -93,6 +98,7 @@ pub const ICONS: &[(&str, &str)] = &[
     ("pin-outline", r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><path d="M339.118 60.586a73.143 75.495 0 0 1 26.946-5.285l271.046 0.143a73.143 75.495 0 0 1 68.184 102.69l-26.739 71.48 0.103 185.985 92.027 109.72a73.143 75.495 0 0 1-55.323 124.897l-174.968-0.089 0.69 308.304-73.15 0.16-0.689-308.481-180.985-0.072a73.143 75.495 0 0 1-55.392-124.755l94.372-113.136-0.104-182.676-27.153-70.91a73.143 75.495 0 0 1 41.135-97.975z" fill="none" stroke="#FFFFFF" stroke-width="76" stroke-linejoin="round"/></svg>"###),
     ("play", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="#ffffff"/></svg>"###),
     ("plus", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"><path d="M12 5v14"/><path d="M5 12h14"/></svg>"###),
+    ("puzzle", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H9.5A1.5 1.5 0 0 0 8 4.5V6H5.5A1.5 1.5 0 0 0 4 7.5V10h1.5a2.5 2.5 0 0 1 0 5H4v2.5A1.5 1.5 0 0 0 5.5 19H8v-1.5a2.5 2.5 0 0 1 5 0V19h2.5a1.5 1.5 0 0 0 1.5-1.5V15h1.5a2.5 2.5 0 0 0 0-5H17V7.5A1.5 1.5 0 0 0 15.5 6H14V3Z"/></svg>"###),
     ("progress", r###"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><g fill="#FFFFFF"><path d="M842.472727 60.509091h-204.8c-18.618182 0-37.236364 18.618182-37.236363 37.236364s18.618182 37.236364 37.236363 37.236363h204.8c32.581818 0 55.854545 23.272727 55.854546 55.854546v651.636363c0 32.581818-23.272727 55.854545-55.854546 55.854546h-651.636363c-32.581818 0-55.854545-23.272727-55.854546-55.854546v-200.145454c0-18.618182-18.618182-37.236364-37.236363-37.236364s-37.236364 18.618182-37.236364 37.236364v200.145454c0 69.818182 60.509091 130.327273 130.327273 130.327273h651.636363c69.818182 0 130.327273-60.509091 130.327273-130.327273v-651.636363c0-69.818182-60.509091-130.327273-130.327273-130.327273z"/><path d="M330.472727 609.745455c153.6 0 279.272727-125.672727 279.272728-279.272728s-125.672727-279.272727-279.272728-279.272727-279.272727 125.672727-279.272727 279.272727 125.672727 279.272727 279.272727 279.272728z m0-484.072728c111.709091 0 204.8 93.090909 204.8 204.8s-93.090909 204.8-204.8 204.8-204.8-93.090909-204.8-204.8 93.090909-204.8 204.8-204.8zM781.963636 535.272727h-144.290909c-18.618182 0-37.236364 18.618182-37.236363 37.236364s18.618182 37.236364 37.236363 37.236364h144.290909c18.618182 0 37.236364-18.618182 37.236364-37.236364s-18.618182-37.236364-37.236364-37.236364z"/><path d="M223.418182 367.709091h107.054545c18.618182 0 37.236364-18.618182 37.236364-37.236364v-125.672727c0-18.618182-18.618182-37.236364-37.236364-37.236364-23.272727 0-37.236364 18.618182-37.236363 37.236364v88.436364h-69.818182c-18.618182 0-37.236364 18.618182-37.236364 37.236363s18.618182 37.236364 37.236364 37.236364zM781.963636 712.145455h-530.618181c-18.618182 0-37.236364 18.618182-37.236364 37.236363s18.618182 37.236364 37.236364 37.236364h530.618181c18.618182 0 37.236364-18.618182 37.236364-37.236364s-18.618182-37.236364-37.236364-37.236363z"/></g></svg>"###),
     ("refresh", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 15-6.7L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15 6.7L3 16"/><path d="M3 21v-5h5"/></svg>"###),
     ("restore", r###"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="12" height="12" rx="1.5"/><path d="M8 8V5.5A1.5 1.5 0 0 1 9.5 4H18.5A1.5 1.5 0 0 1 20 5.5V14.5A1.5 1.5 0 0 1 18.5 16H16"/></svg>"###),
@@ -134,5 +140,58 @@ mod tests {
             resvg::usvg::Tree::from_data(&svg, &resvg::usvg::Options::default())
                 .unwrap_or_else(|error| panic!("图标 {name} 的 SVG 解析失败：{error}"));
         }
+    }
+
+    /// 右键菜单里每一个 `menu_item` 的常量图标名都必须真实存在，不允许出现空白图标位。
+    #[::core::prelude::v1::test]
+    fn every_menu_item_icon_name_exists() {
+        let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(src_dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().map(|e| e != "rs").unwrap_or(true) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap_or_default();
+            for key in ["menu_item(", "menu_item_key("] {
+                for (start, _) in text.match_indices(key) {
+                    let rest = &text[start + key.len()..];
+                    let mut depth = 0i32;
+                    let mut in_str = false;
+                    let mut escaped = false;
+                    let mut comma_at = None;
+                    for (i, ch) in rest.char_indices() {
+                        if in_str {
+                            if escaped { escaped = false; }
+                            else if ch == '\\' { escaped = true; }
+                            else if ch == '"' { in_str = false; }
+                            continue;
+                        }
+                        match ch {
+                            '"' => in_str = true,
+                            '(' | '[' | '{' => depth += 1,
+                            ')' if depth == 0 => break,
+                            ')' | ']' | '}' => depth -= 1,
+                            ',' if depth == 0 => { comma_at = Some(i + 1); break; }
+                            _ => {}
+                        }
+                    }
+                    let Some(after_first) = comma_at.map(|i| rest[i..].trim_start()) else { continue };
+                    if !after_first.starts_with('"') {
+                        continue;
+                    }
+                    let Some(end) = after_first[1..].find('"') else { continue };
+                    let name = &after_first[1..1 + end];
+                    let svg = Assets.load(&format!("icons/{name}.svg"))
+                        .unwrap_or_else(|_| panic!("图标 {name} 读取失败"))
+                        .unwrap_or_else(|| panic!("菜单项图标 {name} 不存在（引用位置 {}）", p.display()));
+                    assert_ne!(std::str::from_utf8(&svg).unwrap_or(""), EMPTY_SVG, "菜单项图标 {name} 为空");
+                    resvg::usvg::Tree::from_data(&svg, &resvg::usvg::Options::default())
+                        .unwrap_or_else(|e| panic!("菜单项图标 {name} SVG 解析失败：{e}"));
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 50, "应检查到足够多的菜单项图标（实际 {checked}）");
     }
 }

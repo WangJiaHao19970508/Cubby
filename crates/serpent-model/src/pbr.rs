@@ -66,6 +66,8 @@ impl TextureSet {
         self.maps[kind.index()] = None;
         if matches!(kind, TextureKind::Roughness | TextureKind::Metallic | TextureKind::Occlusion) { self.packed_orm = None; }
     }
+    /// 只清掉这一槽的显式路径；ORM 打包图的来源仍保留（模型预览单独取消某一张贴图时用）。
+    pub fn clear_one(&mut self, kind: TextureKind) { self.maps[kind.index()] = None; }
     pub fn count(&self) -> usize { TextureKind::ALL.iter().filter(|kind| self.display_path(**kind).is_some()).count() }
     pub fn display_path(&self, kind: TextureKind) -> Option<&Path> {
         self.get(kind).or_else(|| matches!(kind, TextureKind::Roughness | TextureKind::Metallic | TextureKind::Occlusion).then_some(self.packed_orm.as_deref()).flatten())
@@ -139,6 +141,35 @@ fn packed_channel(path: &Path, channel: usize) -> Result<Texture, String> {
         let v = pixel[channel]; pixel[0] = v; pixel[1] = v; pixel[2] = v;
     }
     Ok(texture)
+}
+
+/// Some OBJ exports have usemtl names but no MTL. Only accept exact
+/// material stems in the model directory or its conventional texture folders.
+pub(crate) fn match_obj_albedo(path: &Path, mesh: &mut Mesh) {
+    let Some(root) = path.parent() else {return};
+    if mesh.materials.is_empty() {return;}
+    let mut files = std::collections::HashMap::new();
+    for dir in [root.to_owned(),root.join("tex"),root.join("textures"),root.join("maps")] {
+        let Ok(entries) = std::fs::read_dir(dir) else {continue};
+        for file in entries.flatten().map(|e|e.path()).filter(|p|is_image(p)) {
+            let Some(name) = file.file_stem().and_then(|s|s.to_str()) else {continue};
+            files.entry(name.to_lowercase()).and_modify(|old:&mut PathBuf| {
+                if file.parent()==old.parent() && file<*old { *old=file.clone(); }
+            }).or_insert(file);
+        }
+    }
+    let mut bytes = 0;
+    for m in &mut mesh.materials {
+        if m.texture.is_some() || m.name.is_empty() {continue;}
+        if let Some(file) = files.get(&m.name.to_lowercase()) {
+            if let Ok(tex) = decode(file) {
+                bytes += tex.pixels.len();
+                if bytes>128*1024*1024 {break;}
+                m.texture = Some(tex);
+                m.base_color = [1.;4];
+            }
+        }
+    }
 }
 
 fn scan(source: &Path, recurse: bool) -> TextureSet {

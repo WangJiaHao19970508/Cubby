@@ -24,7 +24,7 @@
   const SOURCE_LABEL = {
     img: '图片', background: '背景图', svg: '内联 SVG', video: '视频', audio: '音频',
     link: '链接', canvas: '画布', poster: '视频封面', meta: '页面封面', embed: '嵌入', page: '页面',
-    'video-frame': '视频当前帧',
+    'video-frame': '视频当前帧', 'x-post': 'X 视频',
   };
 
   // ---------------------------------------------------------------------
@@ -136,6 +136,7 @@
 
   function previewSrc(item) {
     if (item.previewUrl) return item.previewUrl;
+    if (item.kind === 'video' || item.kind === 'audio') return '';
     if (item.dataUrl) return item.dataUrl;
     if (item.url) return item.url;
     return '';
@@ -166,10 +167,153 @@
   const DIRECT_VIDEO_EXT = ['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'ogv', 'flv', '3gp'];
   const STREAM_MANIFEST = /\.(m3u8|m3u|mpd|isml?|f4m)(?:$|[?#])/i;
 
+  // 只取网页公开给当前作品的媒体地址，不把作品详情页或分片当视频。
+  const xpc = /(^|\.)xinpianchang\.com$/i.test(location.hostname);
+  function fileVideo(value, base = document.baseURI) {
+    if (typeof value !== 'string' || !value.trim()) return '';
+    try {
+      const u = new URL(value, base);
+      return /^https?:$/.test(u.protocol) && DIRECT_VIDEO_EXT.includes(u.pathname.split('.').pop().toLowerCase())
+        && !STREAM_MANIFEST.test(u.href) && !/\b(?:segment|chunk|init)[-_]?\d*\.mp4$/i.test(u.pathname) ? u.href : '';
+    } catch { return ''; }
+  }
+
+  function cardSource(node) {
+    if (!node) return '';
+    for (const key of ['data-video-url', 'data-video-src', 'data-video', 'data-play-url', 'data-preview-url', 'data-mp4', 'data-src', 'href']) {
+      const src = fileVideo(node.getAttribute(key));
+      if (src) return src;
+    }
+    return '';
+  }
+
+  function imageSource(img) {
+    const current = img.currentSrc || img.getAttribute('src') || '';
+    const lazy = ['data-original', 'data-src', 'data-lazy-src', 'data-actualsrc', 'data-echo', 'data-url']
+      .map(k => img.getAttribute(k)).find(v => isUsefulUrl(v) && !fileVideo(v));
+    if (lazy && (!current || /^(data:|blob:)|placeholder|blank\.gif|loading\./i.test(current) || img.naturalWidth <= 2)) return lazy;
+    return current || lazy || (img.getAttribute('data-srcset') || img.getAttribute('srcset') || '').split(',').pop().trim().split(/\s+/)[0];
+  }
+
+  function pageVideo(doc = document, base = document.baseURI) {
+    for (const meta of doc.querySelectorAll('meta[property^="og:video"],meta[name="twitter:player:stream"],link[itemprop="contentUrl"]')) {
+      const url = fileVideo(meta.content || meta.getAttribute('href'), base);
+      if (url) return url;
+    }
+    for (const script of doc.querySelectorAll('script[type="application/ld+json"]')) {
+      if (script.textContent.length > 2000000) continue;
+      try {
+        const json = JSON.parse(script.textContent);
+        for (const entry of [json].flat().flatMap(obj => obj?.['@graph'] || obj)) {
+          if (entry?.['@type'] === 'VideoObject' && fileVideo(entry.contentUrl, base)) return fileVideo(entry.contentUrl, base);
+        }
+      } catch { /* 不完整的结构化数据 */ }
+    }
+    return '';
+  }
+
+  let lastData, cards = new Map();
+  function workSource(link, doc = document) {
+    if (!xpc || !link) return '';
+    const id = /^\/a(\d+)\/?$/.exec(link.pathname)?.[1];
+    if (!id || link.origin !== location.origin) return '';
+    const data = doc.getElementById('__NEXT_DATA__')?.textContent || '';
+    if (data !== lastData) {
+      lastData = data;
+      cards = new Map();
+      if (data && data.length < 8000000) {
+        try {
+          const stack = [JSON.parse(data)];
+          while (stack.length) {
+            const obj = stack.pop();
+            if (!obj || typeof obj !== 'object') continue;
+            const key = obj.article_id || obj.articleId || obj.id;
+            if (key) {
+              const src = [obj.video_url, obj.videoUrl, obj.video, obj.video?.url, obj.play_url, obj.preview_url, obj.video_preview, obj.videofile, obj.video_file, obj.preview, obj.video?.source, obj.video?.play_url, obj.video?.preview_url].map(value => fileVideo(value, link.href)).find(Boolean);
+              if (src) cards.set(String(key), src);
+            }
+            for (const child of Object.values(obj)) if (child && typeof child === 'object') stack.push(child);
+          }
+        } catch { /* 等待页面完成加载 */ }
+      }
+    }
+    return cards.get(id) || '';
+  }
+
+  function workLink(node) {
+    return xpc && node?.origin === location.origin && /^\/a\d+\/?$/.test(node.pathname)
+      && node.querySelector('img,picture,[data-bg],[style*="background"]');
+  }
+
+  // 作者页可能只展示封面与作品链接。仅在点击该作品时读取同站公开详情。
+  async function resolveWork(link) {
+    const url = new URL(link.pathname, location.origin);
+    const response = await fetch(url.href, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(10000) });
+    if (!response.ok) throw new Error('暂时无法读取作品，请打开作品并播放后再试');
+    const html = await response.text();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const direct = pageVideo(doc, url.href) || workSource(link, doc) ||
+      [...doc.querySelectorAll('video[src],video source[src],video[data-src]')]
+        .map(el => fileVideo(el.getAttribute('src') || el.dataset.src, url.href)).find(Boolean);
+    if (!direct) throw new Error('作品页没有公开的视频文件地址，请打开作品并播放，再点左上角按钮');
+    return { kind: 'video', source: 'video', url: direct, name: cleanName(doc.title || link.title, nameFromUrl(direct, 'video.mp4')),
+      referer: url.href, pageUrl: url.href };
+  }
+
+  const cardSelector = '[data-video-url],[data-video-src],[data-video],[data-play-url],[data-preview-url],[data-mp4],a[href]';
+  function cardItem(node) {
+    const src = cardSource(node) || workSource(node);
+    if (!src) return null;
+    const img = node.querySelector('img');
+    const preview = img && imageSource(img);
+    return { kind: 'video', source: 'video', url: src, previewUrl: preview ? absUrl(preview) : '',
+      name: cleanName(node.title || img?.alt || node.textContent, nameFromUrl(src, 'video.mp4')) };
+  }
+
+  function videoSource(video) {
+    const src = mediaSrc(video);
+    if (src && !src.startsWith('blob:') && !STREAM_MANIFEST.test(src)) return src;
+    const direct = cardSource(video) || cardSource(video.querySelector('source[data-src]'))
+      || [...video.querySelectorAll('source[src]')].map(el => fileVideo(el.src)).find(Boolean)
+      || cardItem(video.parentElement?.closest(cardSelector) || video)?.url;
+    if (direct) return direct;
+    if (document.querySelectorAll('video').length === 1 && video === document.querySelector('video')) {
+      return (xpc && workSource(location)) || pageVideo() || src;
+    }
+    return src;
+  }
+
+  function videoFrameItem(video) {
+    return { kind: 'video', source: 'video-frame', frameOnly: true, videoId: videoHandle(video),
+      name: frameName(video.title || video.getAttribute('aria-label') || document.title),
+      width: video.videoWidth, height: video.videoHeight, previewUrl: video.poster || '',
+      pageUrl: location.href, referer: location.href };
+  }
+
+  function scanVideos(add) {
+    const videos = document.querySelectorAll('video');
+    for (const video of videos) {
+      if (video.mediaKeys || video.webkitKeys) continue;
+      const item = itemFromVideo(video);
+      add(item);
+      if (video.poster) add({ kind: 'image', source: 'poster', url: video.poster, name: nameFromUrl(video.poster, 'poster') });
+    }
+    if (!videos.length) {
+      const url = (xpc && workSource(location)) || pageVideo();
+      if (url) add({ kind: 'video', source: 'meta', url, name: cleanName(document.title, nameFromUrl(url, 'video.mp4')) });
+    }
+    for (const node of document.querySelectorAll(cardSelector)) {
+      const item = cardItem(node);
+      if (item) add(item);
+    }
+  }
+
+
+
   function videoDownloadable(video) {
     if (!video) return { ok: false, reason: 'none' };
     if (video.mediaKeys || video.webkitKeys) return { ok: false, reason: 'drm' };
-    const src = mediaSrc(video);
+    const src = videoSource(video);
     if (!src) return { ok: false, reason: 'mse' };
     if (src.startsWith('blob:')) {
       // blob: 两种可能：MSE 流（fetch 不出字节）或页面把下好的文件包成了 Blob。
@@ -234,6 +378,7 @@
   // 播放器在视口里的矩形报回去，后台改用 captureVisibleTab 截屏 + 裁剪。
   function grabVideoFrame(video) {
     if (!video) return { ok: false, error: '找不到这个视频了（页面可能刷新过）' };
+    if (video.mediaKeys || video.webkitKeys) return { ok: false, error: '当前视频受保护，不能抓取' };
     const w = video.videoWidth || 0;
     const h = video.videoHeight || 0;
     if (w < 2 || h < 2) return { ok: false, error: '视频还没出画面，先让它播一下再抓' };
@@ -243,41 +388,31 @@
       canvas.height = h;
       const ctx = canvas.getContext('2d');
       ctx.drawImage(video, 0, 0, w, h);
-      if ((video.mediaKeys || video.webkitKeys) && frameLooksBlack(ctx, w, h)) {
-        return { ok: false, error: '这个视频有 DRM 加密保护，浏览器只输出黑帧，抓不到画面' };
-      }
       const dataUrl = canvas.toDataURL('image/png');
       if (!dataUrl || dataUrl.length < 200) return { ok: false, error: '这一帧是空的' };
       return { ok: true, dataUrl, width: w, height: h };
     } catch (error) {
       const rect = video.getBoundingClientRect();
+      let win = window, x = rect.left, y = rect.top;
+      while (win !== win.top) {
+        const host = win.frameElement;
+        if (!host) return { ok: false, error: '跨域嵌入的视频无法安全定位，请打开播放器原页面后再试' };
+        const box = host.getBoundingClientRect();
+        if (Math.abs(box.width - host.offsetWidth) > 1 || Math.abs(box.height - host.offsetHeight) > 1)
+          return { ok: false, error: '嵌入播放器已缩放，请打开播放器原页面后再试' };
+        x += box.left + host.clientLeft;
+        y += box.top + host.clientTop;
+        win = win.parent;
+      }
       if (rect.width < 8 || rect.height < 8) return { ok: false, error: '视频还没显示出来' };
       return {
         ok: false, tainted: true,
         error: '这个视频跨域，浏览器不允许直接读画面像素',
-        rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
+        rect: { x, y, width: rect.width, height: rect.height },
       };
     }
   }
 
-  function frameLooksBlack(ctx, w, h) {
-    try {
-      const points = [
-        [w >> 1, h >> 1], [w >> 2, h >> 2], [(w * 3) >> 2, h >> 2],
-        [w >> 2, (h * 3) >> 2], [(w * 3) >> 2, (h * 3) >> 2],
-      ];
-      for (const [x, y] of points) {
-        const data = ctx.getImageData(x, y, 1, 1).data;
-        if (data[3] > 0 && (data[0] > 8 || data[1] > 8 || data[2] > 8)) return false;
-      }
-      return true;
-    } catch (error) {
-      return false;
-    }
-  }
-
-  // 把整页截图按视频矩形裁下来（跨域视频的兜底路径）。
-  // 截图是设备像素，比例用 图宽 / innerWidth 自动换算（顺带兼容高 DPI 缩放）。
   async function cropFrame(dataUrl, rect) {
     const image = await new Promise((resolve, reject) => {
       const img = new Image();
@@ -304,18 +439,50 @@
     return { ok: true, dataUrl: canvas.toDataURL('image/png'), width: sw, height: sh };
   }
 
+  // 在时间线中按视频所在帖子定位，避免把当前网址误当成另一条帖子的地址。
+  function xPost(video) {
+    const onX = host => /^(?:(?:www|mobile)\.)?(?:twitter|x)\.com$/i.test(host);
+    if (!onX(location.hostname) || video.mediaKeys || video.webkitKeys) return null;
+    const article = video.closest('article,[data-testid="tweet"]');
+    const parse = href => {
+      if (!href) return null;
+      const url = new URL(href, document.baseURI);
+      const match = /^\/(?:[\w]+\/status|i\/web\/status)\/([1-9]\d{0,19})(?:\/video\/([1-4]))?\/?$/.exec(url.pathname);
+      return match && onX(url.hostname) ? { status: match[1], index: Number(match[2] || 0) } : null;
+    };
+    const wrapped = parse(video.closest('a[href]')?.href);
+    const stamp = parse(article?.querySelector('time')?.closest('a[href]')?.href);
+    const current = parse(location.href);
+    const post = wrapped || stamp || parse(article?.querySelector('a[href*="/status/"]')?.href)
+      || (!article && current);
+    if (!post) return null;
+    const videos = article ? [...article.querySelectorAll('video')] : [];
+    if (!post.index && !article && document.querySelectorAll('video').length > 1) return null;
+    if (!post.index && current?.status === post.status && videos.length <= 1) post.index = current.index;
+    if (!post.index) post.index = Math.max(1, videos.indexOf(video) + 1);
+    return post.index <= 4 ? post : null;
+  }
+
+
+
   function itemFromVideo(video) {
+    const post = xPost(video);
+    if (post) {
+      return { kind: 'video', source: 'x-post', post, videoId: videoHandle(video),
+        name: 'X_' + post.status + '_' + post.index + '.mp4', previewUrl: video.poster || '',
+        width: video.videoWidth, height: video.videoHeight, pageUrl: location.href };
+    }
     const label = cleanName(video.getAttribute('title') || video.getAttribute('aria-label'), '');
     const direct = videoDownloadable(video);
     if (direct.ok) {
-      const src = mediaSrc(video);
+      const src = videoSource(video);
       const url = absUrl(src);
       // blob: 地址里没有文件名（末段是 UUID），名字优先用标题 / 页面标题
       const fallback = src.startsWith('blob:')
         ? cleanName(document.title, 'video')
         : nameFromUrl(url, 'video.mp4');
       return {
-        kind: 'video', source: 'video', url,
+        kind: 'video', source: 'video', url, previewUrl: video.poster || '',
         name: cleanName(label, fallback),
         width: video.videoWidth || 0, height: video.videoHeight || 0,
         // 直接下失败时（防盗链 / 其实是伪装流）后台拿它兜底抓当前帧。
@@ -323,16 +490,7 @@
         pageUrl: location.href, referer: location.href,
       };
     }
-    // 流媒体 / 加密视频：不抓视频本体，只抓当前帧。
-    const poster = video.poster ? absUrl(video.poster) : '';
-    return {
-      kind: 'image', source: 'video-frame', frameOnly: true,
-      videoId: videoHandle(video),
-      name: frameName(label || document.title),
-      width: video.videoWidth || 0, height: video.videoHeight || 0,
-      previewUrl: poster || undefined,
-      pageUrl: location.href, referer: location.href,
-    };
+    return videoFrameItem(video);
   }
 
   function backgroundUrl(el) {
@@ -356,7 +514,7 @@
   // ---------------------------------------------------------------------
 
   function itemFromImg(img) {
-    const src = img.currentSrc || img.src || img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('data-lazy-src') || '';
+    const src = imageSource(img);
     if (!isUsefulUrl(src)) return { error: '这张图片还没有可下载的地址' };
     if (src.startsWith('data:') && src.length < 150) return { error: '这张图片只是很小的占位图' };
     const url = absUrl(src);
@@ -480,6 +638,7 @@
       if (item.inline) key = `svg:${item.content}`;
       else if (item.dataUrl) key = `data:${item.kind}:${item.dataUrl.slice(0, 160)}:${item.dataUrl.length}`;
       else if (item.url) key = `${item.kind}:${item.url}`;
+      else if (item.post) key = 'x:' + item.post.status + ':' + item.post.index;
       else if (item.videoId) key = `frame:${item.videoId}`;
       else return;
       if (seen.has(key)) return;
@@ -494,20 +653,17 @@
       items.push(item);
     };
 
-    // 1) <img>
-    document.querySelectorAll('img').forEach((img) => {
-      const src = img.currentSrc || img.src || img.getAttribute('data-src') || img.getAttribute('data-original') || '';
-      if (!isUsefulUrl(src)) return;
-      if (src.startsWith('data:') && src.length < 150) return;
+    // 先扫描视频，避免长列表里的缩略图和图标耗尽上限。
+    scanVideos(add);
+    document.querySelectorAll('img').forEach(img => {
+      const item = itemFromImg(img);
+      if (!item.error) add(item);
+    });
+    document.querySelectorAll('[data-background], [data-bg], [data-background-image]').forEach(node => {
+      const src = node.dataset.background || node.dataset.bg || node.dataset.backgroundImage;
+      if (!src || !/^(?:https?:|\/)/i.test(src) || fileVideo(src)) return;
       const url = absUrl(src);
-      const kind = guessKindFromUrl(url) === 'svg' ? 'svg' : 'image';
-      const rect = img.getBoundingClientRect();
-      add({
-        kind, source: 'img', url,
-        name: cleanName(img.alt || img.getAttribute('title'), nameFromUrl(url, kind === 'svg' ? 'image.svg' : 'image')),
-        width: img.naturalWidth || Math.round(rect.width) || 0,
-        height: img.naturalHeight || Math.round(rect.height) || 0,
-      });
+      add({ kind: 'image', source: 'background', url, name: nameFromUrl(url, 'image') });
     });
 
     // 2) CSS 背景图
@@ -542,17 +698,6 @@
         kind: 'svg', source: 'svg', inline: true, content, name: svgName(svg),
         width: Math.round(rect.width), height: Math.round(rect.height),
       });
-    });
-
-    // 4) <video> + 封面
-    // 能直接下的记视频本体；MSE / HLS / DASH / DRM 的记「当前帧」（保存时现抓一张 PNG）。
-    document.querySelectorAll('video').forEach((video) => {
-      add(itemFromVideo(video));
-      const poster = video.poster || '';
-      if (isUsefulUrl(poster)) {
-        const url = absUrl(poster);
-        add({ kind: 'image', source: 'poster', url, name: nameFromUrl(url, 'poster') });
-      }
     });
 
     // 5) <audio>
@@ -629,6 +774,50 @@
     });
   }
 
+  // Keep base64 below Chromium's message limit. Never transfer an opaque or partial response.
+  async function readPlayerFile({ videoId, url }) {
+    const video = videoRegistry.get(videoId);
+    if (!video?.isConnected || video.mediaKeys || video.webkitKeys ||
+        !/^https?:\/\//i.test(url) || absUrl(videoSource(video)) !== url || STREAM_MANIFEST.test(url)) {
+      throw new Error('播放器已切换或视频受保护，无法转存');
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 25000);
+    try {
+      const response = await fetch(url, { mode: 'cors', credentials: 'same-origin', signal: controller.signal });
+      const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      if (response.status !== 200 || !/^video\/[a-z0-9.+-]+$/.test(mime) || !response.body) {
+        throw new Error('服务器未提供完整视频（HTTP ' + response.status + '），请刷新作品页重新播放后再试');
+      }
+      const max = 40 * 1024 * 1024;
+      const expected = Number(response.headers.get('content-length'));
+      const tooBig = '直链被拒绝（403），浏览器备用转存上限为 40 MB';
+      if (expected > max) throw new Error(tooBig);
+      const reader = response.body.getReader();
+      let total = 0;
+      const parts = [];
+      for (;;) {
+        const {done, value} = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > max) throw new Error(tooBig);
+        parts.push(value);
+      }
+      if (!total || (expected && expected !== total)) throw new Error('视频数据不完整，未保存');
+      const blob = new Blob(parts, { type: mime });
+      const dataUrl = await new Promise((resolve, reject) => {
+        const file = new FileReader();
+        file.onload = () => resolve(file.result);
+        file.onerror = () => reject(new Error('视频读取失败'));
+        file.readAsDataURL(blob);
+      });
+      return { ok: true, mime, dataUrl };
+    } finally {
+      clearTimeout(timeout);
+      controller.abort();
+    }
+  }
+
   async function requestCapture(item) {
     const payload = {
       kind: item.kind || 'auto',
@@ -638,7 +827,10 @@
       source: item.source || '',
     };
     if (item.videoId) payload.videoId = item.videoId;
-    if (item.inline && item.content) {
+    if (item.fileOnly) payload.fileOnly = true;
+    if (item.post) {
+      payload.post = item.post;
+    } else if (item.inline && item.content) {
       payload.inline = true;
       payload.content = item.content;
       payload.mime = item.mime || 'image/svg+xml';
@@ -655,6 +847,7 @@
           payload.dataUrl = await blobToDataUrl(item.url);
         } catch (error) {
           // 读不出字节 = MSE 流（分段喂给 MediaSource 的 blob）：不报错，改抓当前帧。
+          if (item.fileOnly) return { ok: false, error: '没有可直接保存的视频文件，可尝试录片段或存帧' };
           if (!item.videoId) return { ok: false, error: '读取 blob 失败：' + (error && error.message ? error.message : error) };
           payload.kind = 'image';
           payload.frameOnly = true;
@@ -694,11 +887,14 @@
   const ui = { host: null, shadow: null, toast: null, hover: null, panel: null, tabs: null, list: null, msg: null, save: null, all: null, sel: null, count: null, toastTimer: 0 };
 
   function ensureUi() {
-    if (ui.host) return ui;
+    if (ui.host) {
+      if (!ui.host.isConnected) document.documentElement.appendChild(ui.host);
+      return ui;
+    }
     const host = document.createElement('div');
     host.id = 'cubby-capture-root';
     host.style.cssText = 'all: initial; position: fixed; inset: 0; z-index: 2147483647; pointer-events: none;';
-    const shadow = host.attachShadow({ mode: 'open' });
+    const shadow = host.attachShadow({ mode: 'closed' });
     shadow.innerHTML = `
       <style>
         :host { all: initial; }
@@ -719,7 +915,20 @@
           box-shadow: 0 4px 14px rgba(0,0,0,.35); pointer-events: auto; z-index: 2;
         }
         .hover:hover { background: #3b6fd8; border-color: #5a8cf0; }
-        .hover[hidden] { display: none; }
+        .hover[hidden], .video-bar[hidden], .video-bar [hidden] { display: none; }
+        .video-bar {
+          display: flex; align-items: center; position: fixed; z-index: 2; pointer-events: auto;
+          padding: 3px; gap: 2px; background: rgba(23,25,29,.88); border: 1px solid #ffffff32;
+          box-shadow: 0 2px 9px #0003; backdrop-filter: blur(12px); border-radius: 10px;
+          overflow-x: auto; scrollbar-width: none;
+        }
+        .video-bar button {
+          color: #f2f4f8; border: 0; background: transparent; border-radius: 7px; padding: 0 8px;
+          font: 500 12px/26px "Microsoft YaHei",system-ui,sans-serif; white-space: nowrap; cursor: pointer;
+        }
+        .video-bar button:hover, .video-bar button:focus-visible { background: #3479db; }
+        .video-bar .active { background: #b63941; }
+        .video-bar svg { vertical-align: -2px; margin-right: 4px; }
         .panel {
           position: fixed; right: 16px; top: 16px; width: 430px; max-width: calc(100vw - 32px);
           max-height: calc(100vh - 32px); display: flex; flex-direction: column;
@@ -774,6 +983,11 @@
       </style>
       <div class="toast" hidden></div>
       <button class="hover" hidden type="button"><span>⬇</span><span>保存到 Cubby</span></button>
+      <div class="video-bar" role="group" aria-label="Cubby 视频抓取" hidden>
+        <button type="button" data-action="save" title="保存视频文件到 Cubby"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2v8m-3-3 3 3 3-3M2 10v3h12v-3"/></svg>存视频</button>
+        <button type="button" data-action="record" title="录制播放片段到 Cubby，单段最多 32 MB">录片段</button>
+        <button type="button" data-action="frame" title="保存当前画面为 PNG 到 Cubby">存帧</button>
+      </div>
       <div class="panel" hidden>
         <div class="head"><div class="title">Cubby 抓取<span class="count"></span></div><button class="close" type="button" title="关闭">✕</button></div>
         <div class="tabs"></div>
@@ -787,6 +1001,8 @@
     ui.shadow = shadow;
     ui.toast = shadow.querySelector('.toast');
     ui.hover = shadow.querySelector('.hover');
+    ui.videoBar = shadow.querySelector('.video-bar');
+    bindVideoBar();
     ui.panel = shadow.querySelector('.panel');
     ui.tabs = shadow.querySelector('.tabs');
     ui.list = shadow.querySelector('.list');
@@ -839,7 +1055,8 @@
       if (item) saveOne(item);
     });
 
-    (document.documentElement || document.body).appendChild(host);
+    const root = document.fullscreenElement;
+    (root && root.tagName !== 'VIDEO' ? root : document.documentElement).appendChild(host);
     return ui;
   }
 
@@ -852,8 +1069,14 @@
     ui.toastTimer = setTimeout(() => { if (ui.toast) ui.toast.hidden = true; }, 3200);
   }
 
+  function restoreCaptureUi() {
+    clearTimeout(ui.restoreTimer);
+    if (ui.host) ui.host.style.visibility = '';
+  }
+
   function hideHoverButton() {
     if (ui.hover) ui.hover.hidden = true;
+    if (ui.videoBar && !recording) ui.videoBar.hidden = true;
   }
 
   function visibleItems() {
@@ -923,7 +1146,7 @@
       const meta = document.createElement('div');
       meta.className = 'meta';
       const dims = item.width ? ` · ${item.width}×${item.height || '?'}` : '';
-      const status = item._status === 'ok' ? ' · ✓ 已保存' : item._status === 'fail' ? ' · ✗ 失败' : '';
+      const status = item._status === 'queued' ? ' · 已提交' : item._status === 'ok' ? ' · ✓ 已保存' : item._status === 'fail' ? ' · ✗ 失败' : '';
       meta.textContent = `${KIND_LABEL[item.kind] || item.kind} · ${SOURCE_LABEL[item.source] || item.source || ''}${dims}${status}`;
       info.append(name, meta);
       row.append(check, thumb, info);
@@ -958,6 +1181,7 @@
   function closePanel() {
     state.panelOpen = false;
     if (ui.panel) ui.panel.hidden = true;
+    refreshHover();
   }
 
   async function saveHovered() {
@@ -978,7 +1202,7 @@
     if (!item || state.saving) return;
     setMsg(`正在保存：${item.name || ''}`);
     const result = await requestCapture(item);
-    if (result && result.ok) item._status = 'ok';
+    if (result && result.ok) item._status = result.queued ? 'queued' : 'ok';
     else { item._status = 'fail'; item._error = (result && result.error) || '未知错误'; }
     renderPanel();
     resultToast(result);
@@ -990,7 +1214,7 @@
     if (!targets.length) { setMsg('先勾选要保存的素材'); return; }
     state.saving = true;
     renderPanel();
-    let ok = 0;
+    let ok = 0, queued = 0;
     let dedup = 0;
     let fail = 0;
     let firstError = '';
@@ -999,8 +1223,8 @@
       setMsg(`正在保存 ${index + 1}/${targets.length}：${item.name || ''}`);
       const result = await requestCapture(item);
       if (result && result.ok) {
-        item._status = 'ok';
-        ok += 1;
+        item._status = result.queued ? 'queued' : 'ok';
+        if (result.queued) queued += 1; else ok += 1;
         if (result.dedup) dedup += 1;
       } else {
         item._status = 'fail';
@@ -1013,11 +1237,12 @@
     state.saving = false;
     renderPanel();
     const parts = [];
+    if (queued) parts.push('已提交 ' + queued + ' 项到 Cubby 任务进度');
     if (ok) parts.push(`成功 ${ok} 项${dedup ? `（其中 ${dedup} 项已存在，未重复保存）` : ''}`);
     if (fail) parts.push(`失败 ${fail} 项：${firstError}`);
     const summary = parts.join('，');
     setMsg(summary);
-    showToast(fail ? `Cubby：${summary}` : `已保存 ${ok} 项到 Cubby「下载」`, fail > 0);
+    showToast('Cubby：' + summary, fail > 0);
   }
 
   // ---------------------------------------------------------------------
@@ -1059,37 +1284,238 @@
     return null;
   }
 
-  function updateHover() {
-    const move = state.lastMove;
-    if (!move || !state.hoverEnabled || state.panelOpen) { hideHoverButton(); return; }
-    const target = findHoverTarget(move.target);
-    if (!target) {
-      state.hoverEl = null;
-      hideHoverButton();
-      return;
+  // 播放器的封面、字幕、控制层经常位于 video 上方。按同一播放器内的可见区域命中。
+  function hitMedia(move) {
+    const { x, y, target } = move;
+    const inside = el => {
+      const r = el.getBoundingClientRect();
+      return r.width >= 60 && r.height >= 42 && x >= r.left && x < r.right && y >= r.top && y < r.bottom
+        && getComputedStyle(el).visibility !== 'hidden' && getComputedStyle(el).opacity !== '0';
+    };
+    const layer = document.elementsFromPoint?.(x, y) || [];
+    const video = [target, ...layer].find(el => el.tagName === 'VIDEO' && inside(el));
+    if (video) return video;
+    let node = target;
+    for (let depth = 0; node && node !== document.body && node !== document.documentElement && depth < 6; depth++, node = node.parentElement) {
+      if (!inside(node)) continue;
+      const player = node.querySelector('video') || node.shadowRoot?.querySelector('video');
+      if (player && inside(player)) return player;
+      if (node.matches(cardSelector) && (cardItem(node) || workLink(node))) return node;
+      if (xpc && (node.matches('a[href]') || node.querySelector('a[href*="/a"]'))) {
+        const image = [...node.querySelectorAll('img')].find(inside);
+        if (image) return image;
+      }
     }
-    state.hoverEl = target;
-    ensureUi();
-    const button = ui.hover;
-    button.hidden = false;
-    const x = Math.min(Math.max(8, move.x + 14), Math.max(8, window.innerWidth - 140));
-    const y = Math.min(Math.max(8, move.y + 18), Math.max(8, window.innerHeight - 40));
-    button.style.left = `${x}px`;
-    button.style.top = `${y}px`;
+    return layer.find(el => el.tagName === 'IMG' && inside(el)) || findHoverTarget(target);
   }
 
-  document.addEventListener('mousemove', (event) => {
-    if (ui.host && (event.target === ui.host || event.target === ui.panel || event.target === ui.hover)) return;
-    if (!state.hoverEnabled || state.panelOpen) return;
-    state.lastMove = { x: event.clientX, y: event.clientY, target: event.target };
+  let recording = null;
+  function finishRecording() {
+    if (recording && recording.recorder.state !== 'inactive') recording.recorder.stop();
+  }
+
+  function recordClip(video) {
+    if (recording) { finishRecording(); return; }
+    if (video.mediaKeys || video.webkitKeys || video.paused || !video.videoWidth) {
+      showToast('请先播放允许录制的视频', true);
+      return;
+    }
+    let stream;
+    try {
+      stream = video.captureStream();
+      if (!stream.getVideoTracks().some(track => !track.muted)) throw new Error('没有可用视频轨道');
+      const recorder = new MediaRecorder(stream, { mimeType: 'video/webm' });
+      const session = { video, recorder };
+      const chunks = [];
+      let bytes = 0, failed = false;
+      const name = cleanName(video.title || document.title, 'video') + '_clip.webm';
+      recorder.ondataavailable = e => {
+        if (!e.data.size) return;
+        bytes += e.data.size;
+        // Chromium 消息有大小上限，给 Base64 和 JSON 留出空间。
+        if (bytes > 32 * 1024 * 1024) { if (recorder.state === 'recording') recorder.stop(); return; }
+        chunks.push(e.data);
+      };
+      recorder.onerror = () => { failed = true; };
+      recorder.onstop = async () => {
+        video.removeEventListener('ended', finishRecording);
+        video.removeEventListener('emptied', finishRecording);
+        stream.getTracks().forEach(track => track.stop());
+        recording = null;
+        refreshHover();
+        if (failed || !chunks.length) { showToast('录制失败，浏览器未提供可用画面', true); return; }
+        const url = URL.createObjectURL(new Blob(chunks, { type: 'video/webm' }));
+        try {
+          const dataUrl = await blobToDataUrl(url);
+          const result = await requestCapture({ kind: 'video', source: 'video', dataUrl, name });
+          if (bytes > 32 * 1024 * 1024 && result.ok) result.note = '达到 32 MB 上限，已保存前段';
+          resultToast(result);
+        } catch (e) { showToast('保存片段失败：' + e.message, true); }
+        finally { URL.revokeObjectURL(url); }
+      };
+      recorder.start(1000);
+      recording = session;
+      video.addEventListener('ended', finishRecording, { once: true });
+      video.addEventListener('emptied', finishRecording, { once: true });
+      refreshHover();
+      showToast('正在录制播放内容，点击停止保存为 WebM，单段最多 32 MB', false);
+    } catch {
+      stream?.getTracks().forEach(track => track.stop());
+      showToast('浏览器不允许录制这段视频，可以尝试存帧', true);
+    }
+  }
+
+  function showVideoBar(target) {
+    const video = target.tagName === 'VIDEO' ? target : null;
+    const rect = target.getBoundingClientRect();
+    const left = Math.max(0, rect.left), top = Math.max(0, rect.top);
+    const width = Math.min(innerWidth, rect.right) - left;
+    if (width < 64 || Math.min(innerHeight, rect.bottom) - top < 40) {
+      if (recording) ui.videoBar.hidden = true;
+      else hideHoverButton();
+      return;
+    }
+    ensureUi();
+    ui.hover.hidden = true;
+    const bar = ui.videoBar;
+    const post = video && xPost(video);
+    const src = video && !post ? videoSource(video) : '';
+    const work = !video && workLink(target);
+    const drm = video && (video.mediaKeys || video.webkitKeys);
+    const streaming = !!video && !post && (!src || src.startsWith('blob:') || STREAM_MANIFEST.test(src));
+    const active = recording?.video === target;
+    const save = bar.querySelector('[data-action="save"]');
+    const frame = bar.querySelector('[data-action="frame"]');
+    const record = bar.querySelector('[data-action="record"]');
+    save.title = post ? '下载 X 视频，进度见 Cubby 任务进度' : work && !cardItem(target) ? '从作品详情页查找视频文件' : '保存视频文件到 Cubby';
+    frame.textContent = work ? '存封面' : '存帧';
+    frame.title = work ? '保存作品封面到 Cubby' : '保存当前画面为 PNG 到 Cubby';
+    save.hidden = !!drm || (streaming && !src.startsWith('blob:')) || active;
+    frame.hidden = (!video && !work?.tagName) || !!drm;
+    record.hidden = !active && (!streaming || !!drm || !video?.captureStream || !window.MediaRecorder);
+    record.textContent = active ? '● 停止并保存' : '录片段';
+    record.classList.toggle('active', active);
+    bar.hidden = save.hidden && frame.hidden && record.hidden;
+    bar.style.left = Math.round(left + 8) + 'px';
+    bar.style.top = Math.round(top + 8) + 'px';
+    bar.style.maxWidth = (width - 12) + 'px';
+    state.hoverEl = target;
+  }
+
+  function bindVideoBar() {
+    const bar = ui.videoBar;
+    for (const type of ['pointerdown', 'mousedown', 'dblclick']) bar.addEventListener(type, e => e.stopPropagation());
+    bar.addEventListener('click', async event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const action = event.target.closest('button')?.dataset.action;
+      const el = state.hoverEl;
+      if (!action || !el?.isConnected || state.videoBusy) return;
+      if (action === 'record') { recordClip(el); return; }
+      const video = el.tagName === 'VIDEO';
+      if (video && (el.mediaKeys || el.webkitKeys)) return;
+      state.videoBusy = true;
+      bar.hidden = true;
+      ui.toast.hidden = true;
+      try {
+        let item;
+        if (video) item = action === 'frame' ? videoFrameItem(el) : itemFromVideo(el);
+        else if (action === 'frame') item = describeElement(workLink(el));
+        else {
+          item = cardItem(el);
+          if (!item && workLink(el)) {
+            showToast('正在查找作品的视频文件…', false);
+            item = await resolveWork(el);
+          }
+        }
+        if (!item || item.error || (action === 'save' && item.frameOnly)) {
+          showToast(item?.error || '当前没有视频文件地址，请先播放或选择存帧', true); return;
+        }
+        item.fileOnly = action === 'save';
+        resultToast(await requestCapture(item));
+      } catch (error) {
+        showToast('Cubby：' + error.message, true);
+      } finally {
+        state.videoBusy = false;
+        refreshHover();
+      }
+    });
+  }
+
+  function updateHover() {
+    const move = state.lastMove;
+    if (state.videoBusy || state.panelOpen || !state.hoverEnabled) { hideHoverButton(); return; }
+    if (recording) {
+      if (!recording.video.isConnected) { finishRecording(); return; }
+      showVideoBar(recording.video);
+      if (ui.videoBar.hidden) {
+        ui.videoBar.hidden = false;
+        ui.videoBar.style.left = ui.videoBar.style.top = '8px';
+        ui.videoBar.style.maxWidth = 'none';
+        ui.videoBar.querySelector('[data-action="save"]').hidden = true;
+        ui.videoBar.querySelector('[data-action="frame"]').hidden = true;
+        const stop = ui.videoBar.querySelector('[data-action="record"]');
+        stop.hidden = false;
+        stop.textContent = '● 停止并保存';
+      }
+      return;
+    }
+    if (!move) { hideHoverButton(); return; }
+    const target = hitMedia(move);
+    state.hoverEl = target;
+    if (!target?.isConnected) { hideHoverButton(); return; }
+    if (target.tagName === 'VIDEO' || (target.matches(cardSelector) && (cardItem(target) || workLink(target)))) {
+      showVideoBar(target);
+      return;
+    }
+    ensureUi();
+    ui.videoBar.hidden = true;
+    const rect = target.getBoundingClientRect();
+    ui.hover.hidden = false;
+    ui.hover.style.left = Math.min(Math.max(8, rect.left + 8), Math.max(8, innerWidth - 140)) + 'px';
+    ui.hover.style.top = Math.min(Math.max(8, rect.top + 8), Math.max(8, innerHeight - 40)) + 'px';
+  }
+
+  function refreshHover() {
     if (state.moveRaf) return;
     state.moveRaf = requestAnimationFrame(() => {
       state.moveRaf = 0;
       updateHover();
     });
+  }
+
+  document.addEventListener('mousemove', event => {
+    if (event.target === ui.host || !state.hoverEnabled || state.panelOpen) return;
+    state.lastMove = { x: event.clientX, y: event.clientY, target: event.composedPath()[0] };
+    refreshHover();
   }, true);
-  document.addEventListener('mouseleave', hideHoverButton, true);
-  window.addEventListener('scroll', hideHoverButton, true);
+  document.addEventListener('mouseleave', () => {
+    state.lastMove = null;
+    if (!recording) hideHoverButton();
+  });
+  function refreshPosition() {
+    const move = state.lastMove;
+    if (move) {
+      const target = document.elementFromPoint(move.x, move.y);
+      if (target && target !== ui.host) move.target = target;
+    }
+    if (move || recording) refreshHover();
+  }
+  window.addEventListener('scroll', refreshPosition, true);
+  window.addEventListener('resize', refreshPosition);
+  for (const type of ['loadedmetadata', 'playing', 'emptied', 'loadeddata']) {
+    document.addEventListener(type, e => {
+      if (e.target.tagName === 'VIDEO') refreshPosition();
+    }, true);
+  }
+  document.addEventListener('fullscreenchange', () => {
+    const root = document.fullscreenElement || document.documentElement;
+    if (ui.host && root.tagName !== 'VIDEO') root.appendChild(ui.host);
+    refreshPosition();
+  });
+  window.addEventListener('pagehide', finishRecording);
+
+
 
   document.addEventListener('contextmenu', (event) => {
     state.lastContextTarget = event.target;
@@ -1117,7 +1543,7 @@
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area === 'local' && changes.hoverButton) {
         state.hoverEnabled = changes.hoverButton.newValue !== false;
-        if (!state.hoverEnabled) hideHoverButton();
+        if (!state.hoverEnabled) { finishRecording(); hideHoverButton(); }
       }
     });
   } catch (error) { /* ignore */ }
@@ -1148,6 +1574,12 @@
       })();
       return true;
     }
+    if (message.type === 'cubby-read-player') {
+      readPlayerFile(message).then(sendResponse).catch(e => sendResponse({
+        ok: false, error: e.name === 'Error' ? e.message : '视频直链被拒绝（403），请刷新作品页并重新播放，或使用录片段'
+      }));
+      return true;
+    }
     if (message.type === 'cubby-blob') {
       blobToDataUrl(message.url)
         .then((dataUrl) => sendResponse({ ok: true, dataUrl }))
@@ -1156,7 +1588,17 @@
     }
     // 抓视频当前帧（后台 `cubby-capture-frame` 流程用）：canvas 抽帧，失败时把播放器矩形报回去。
     if (message.type === 'cubby-video-frame') {
-      sendResponse(grabVideoFrame(videoById(message.videoId)));
+      const frame = grabVideoFrame(videoById(message.videoId));
+      if (!frame.tainted || !ui.host) { sendResponse(frame); return undefined; }
+      ui.host.style.visibility = 'hidden';
+      clearTimeout(ui.restoreTimer);
+      ui.restoreTimer = setTimeout(restoreCaptureUi, 3000);
+      requestAnimationFrame(() => requestAnimationFrame(() => sendResponse(frame)));
+      return true;
+    }
+    if (message.type === 'cubby-restore-ui') {
+      restoreCaptureUi();
+      sendResponse({ ok: true });
       return undefined;
     }
     // 跨域视频兜底：后台截了整页可见区域，这里按视频矩形裁成一张图。

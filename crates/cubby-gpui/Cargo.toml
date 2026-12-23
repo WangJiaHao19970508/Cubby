@@ -2,7 +2,7 @@
 name = "cubby-gpui"
 # 显式版本：GPUI 线独立迭代，标题栏的 vX.Y.Z 就是「你有没有在用新构建」的直观标记。
 # 不要改回 version.workspace（那会被 egui 版锁住，用户看不出 GPUI 是否更新）。
-version = "0.1.330"
+version = "0.1.352"
 edition = "2024"
 license.workspace = true
 
@@ -14,7 +14,9 @@ wgpu = { version = "30", default-features = false, features = ["std", "wgsl"] }
 pollster = "0.4"
 raw-window-handle = "0.6"
 anyhow.workspace = true
-serde.workspace = true
+serde = {workspace=true, features=["rc"]}
+base64 = "0.22"
+tempfile = "3"
 serde_json.workspace = true
 image.workspace = true
 # 浮点图预览边解边缩：`image` 只能整张解成 f32（8K EXR 起步 500 MB），
@@ -39,6 +41,8 @@ regex = "1"
 tiny-skia = "0.11"
 
 [target.'cfg(windows)'.dependencies]
+# 直接加载本机 Connecter 自带的 Substance 引擎（substance_sse2_blend + Substance.Native）实时烘焙 .sbsar。
+libloading = "0.8"
 # Windows 上只开 DX12 后端（GPU，非 OpenGL）。
 wgpu = { version = "30", default-features = false, features = ["dx12"] }
 windows = { version = "0.62", features = [
@@ -53,6 +57,7 @@ windows = { version = "0.62", features = [
     # （和 egui 版共用 `cubby/src/shelldnd.rs`，同一条 CF_HDROP 数据对象）。
     # StructuredStorage 是 STGMEDIUM 的门控，SystemServices 是
     # IDropSource::QueryContinueDrag 的按键标志类型。
+    "Win32_System_DataExchange", "Win32_System_Memory",
     "Win32_System_Ole", "Win32_System_SystemServices", "Win32_System_Com_StructuredStorage",
     # 交给 OLE 之前要放掉 GPUI 按下时抢走的鼠标捕获。
     "Win32_UI_Input_KeyboardAndMouse",
@@ -65,8 +70,7 @@ windows = { version = "0.62", features = [
 # 所以 windows-core 必须在本 crate 的依赖里（不能只靠 windows 转发）。
 windows-core = "0.62"
 
-[dev-dependencies]
-tempfile = "3"
+
 
 [dependencies.smallvec]
 version = "1"

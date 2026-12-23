@@ -18,6 +18,7 @@ const QUIET: Duration = Duration::from_millis(400);
 /// 一个目录的监视器。换目录时 `retarget`，旧线程靠 stop 事件退出再 join。
 pub struct DirWatch {
     dir: Option<PathBuf>,
+    recursive: bool,
     rx: Option<Receiver<()>>,
     inner: Option<Inner>,
     /// 监视不可用（建句柄失败 / 线程退出）时退回轮询。
@@ -33,7 +34,7 @@ struct Inner {
 
 impl Default for DirWatch {
     fn default() -> Self {
-        Self { dir: None, rx: None, inner: None, fallen_back: false, last_event: None }
+        Self { dir: None, recursive:false, rx: None, inner: None, fallen_back: false, last_event: None }
     }
 }
 
@@ -45,16 +46,17 @@ impl Drop for DirWatch {
 
 impl DirWatch {
     /// 换监视目标。同一目录不重开。
-    pub fn retarget(&mut self, dir: &Path) {
-        if self.inner.is_some() && self.dir.as_deref().is_some_and(|current| current == dir) {
+    pub fn retarget(&mut self, dir: &Path, recursive:bool) {
+        if self.inner.is_some() && recursive==self.recursive && self.dir.as_deref().is_some_and(|current| current == dir) {
             return;
         }
         self.shutdown();
+        self.recursive=recursive;
         self.dir = Some(dir.to_path_buf());
         #[cfg(windows)]
         {
             let (tx, rx) = channel();
-            match win::spawn(dir, tx) {
+            match win::spawn(dir, tx, recursive) {
                 Some(inner) => {
                     self.inner = Some(inner);
                     self.rx = Some(rx);
@@ -97,7 +99,7 @@ impl DirWatch {
     ///
     /// 尾沿去抖：外部批量改动（往目录里拷 5000 张图）会让 `ReadDirectoryChangesW`
     /// 连续几分钟都有事件。原来每批事件都算一次「变了」，而大目录（条目 > 4000）
-    /// 会走 `reload()`：清选择、清滚动、丢光全部缩略图纹理 —— 拷一个文件夹的工夫，
+    /// 会反复启动后台重扫。拷一个文件夹的工夫，
     /// 界面反复全量重扫。现在把事件攒起来，等**最后一个事件之后安静 400ms** 才报一次。
     /// 代价是单次改动要多等 0.4s 才刷新，对「外部程序存了张图」这种场景可以接受。
     pub fn take_change(&mut self) -> bool {
@@ -125,6 +127,30 @@ impl DirWatch {
     }
 }
 
+// A notification may contain several FILE_NOTIFY_INFORMATION records. Keep
+// mixed batches, and rescan on overflow or a malformed notification.
+#[cfg(windows)]
+fn relevant(dir:&Path, mut bytes:&[u8])->bool {
+    use std::os::windows::ffi::OsStringExt;
+    loop {
+        if bytes.len()<12 {return true;}
+        let next=u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let len=u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        if len==0 || len%2!=0 || len>bytes.len()-12 {return true;}
+        let words:Vec<_>=bytes[12..12+len].chunks_exact(2).map(|b|u16::from_le_bytes([b[0],b[1]])).collect();
+        let name=std::ffi::OsString::from_wide(&words);
+        let rel=Path::new(&name);
+        let hidden=rel.components().any(|c| {
+            let part=c.as_os_str().to_string_lossy();
+            part==".cubby-gpui-trash" || part.starts_with(".cubby-tmp-") || (part.starts_with(".cubby-capture-") && part.ends_with(".part"))
+        });
+        if !hidden && !crate::backend::is_config_path(&dir.join(rel)) {return true;}
+        if next==0 {return false;}
+        if next<12+len || next>=bytes.len(){return true;}
+        bytes=&bytes[next..];
+    }
+}
+
 #[cfg(windows)]
 mod win {
     use std::path::Path;
@@ -145,7 +171,7 @@ mod win {
 
     use super::Inner;
 
-    pub(super) fn spawn(dir: &Path, tx: Sender<()>) -> Option<Inner> {
+    pub(super) fn spawn(dir: &Path, tx: Sender<()>, recursive:bool) -> Option<Inner> {
         let wide: Vec<u16> = {
             use std::os::windows::ffi::OsStrExt;
             dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
@@ -181,11 +207,12 @@ mod win {
         // 会**永久**漏掉（事件在订阅生效前就发生完了），只能等下一次整页重读。
         // 测试 `notices_a_new_file` 偶发失败就是这个竞态。
         let (armed_tx, armed_rx) = std::sync::mpsc::channel::<()>();
+        let dir=dir.to_owned();
         let thread = std::thread::spawn(move || {
             let handle = HANDLE(handle_raw as _);
             let stop_event = HANDLE(stop_raw as _);
             unsafe {
-                watch_loop(handle, stop_event, &tx, Some(armed_tx));
+                watch_loop(handle, stop_event, &tx, Some(armed_tx), &dir, recursive);
                 // 两个句柄都由线程自己关：调用方（界面线程）已经不再 join，
                 // 提前关会让还挂在 `WaitForMultipleObjects` 上的线程拿到无效句柄。
                 let _ = CloseHandle(handle);
@@ -216,6 +243,7 @@ mod win {
         stop_event: HANDLE,
         tx: &Sender<()>,
         mut armed: Option<Sender<()>>,
+        dir:&Path, recursive:bool,
     ) {
         let io_event = match CreateEventW(None, false, false, None) {
             Ok(event) => event,
@@ -228,7 +256,7 @@ mod win {
                 handle,
                 buffer.as_mut_ptr() as *mut _,
                 buffer.len() as u32,
-                true,
+                recursive,
                 FILE_NOTIFY_CHANGE_FILE_NAME
                     | FILE_NOTIFY_CHANGE_DIR_NAME
                     | FILE_NOTIFY_CHANGE_LAST_WRITE
@@ -249,7 +277,7 @@ mod win {
             if index == WAIT_OBJECT_0 {
                 let mut transferred = 0u32;
                 let _ = GetOverlappedResult(handle, &overlapped, &mut transferred, false);
-                if tx.send(()).is_err() {
+                if super::relevant(dir,&buffer[..transferred as usize]) && tx.send(()).is_err() {
                     break;
                 }
             } else if index.0 == WAIT_OBJECT_0.0 + 1 {
@@ -271,10 +299,28 @@ mod tests {
     fn retarget_same_dir_is_a_noop() {
         let mut watch = DirWatch::default();
         let dir = std::env::temp_dir();
-        watch.retarget(&dir);
+        watch.retarget(&dir,false);
         let first = watch.dir.clone();
-        watch.retarget(&dir);
+        watch.retarget(&dir,false);
         assert_eq!(watch.dir, first);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn board_edit_does_not_invalidate_parent_grid() {
+        let dir=tempfile::tempdir().unwrap();
+        let boards=dir.path().join("boards");
+        std::fs::create_dir(&boards).unwrap();
+        let mut watch=DirWatch::default();
+        watch.retarget(dir.path(),false);
+        let doc=boards.join("画布.cubby-canvas");
+        std::fs::write(&doc,b"hello").unwrap();
+        std::fs::write(dir.path().join(".cubby-tmp-download.part"),b"partial").unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(matches!(watch.rx.as_ref().unwrap().try_recv(),Err(TryRecvError::Empty)));
+        watch.retarget(dir.path(),true);
+        std::fs::write(&doc,b"changed").unwrap();
+        assert!(watch.rx.as_ref().unwrap().recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
     #[test]
@@ -282,7 +328,7 @@ mod tests {
         let mut watch = DirWatch::default();
         let dir = std::env::temp_dir().join(format!("cubby-watch-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        watch.retarget(&dir);
+        watch.retarget(&dir,false);
         assert!(!watch.fallen_back, "监视器应当在临时目录上可用");
         std::fs::write(dir.join("hello.txt"), b"hi").unwrap();
         let mut seen = false;

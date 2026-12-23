@@ -11,6 +11,8 @@ use crate::{Root, edit::{self, Transform}, icon, player::Player, preview::{self,
 use crate::theme::*;
 #[path = "range_export.rs"]
 mod range_export;
+#[path="pdf_reader.rs"]
+mod pdf_reader;
 #[path = "mode_ball.rs"]
 mod mode_ball;
 
@@ -164,7 +166,7 @@ fn draw_joint_labels(
 ) {
     let (w, h) = image.dimensions();
     if w == 0 || h == 0 { return; }
-    // 高清帧字大一点，快速帧也能看清；节点多时全画会糊，这里只画名字前 18 字节。
+    // 节点多时只画名称前缀，避免标签重叠。
     let scale = if w >= 700 { 2u32 } else { 1u32 };
     for (index, (pos, name, _depth)) in nodes.iter().enumerate() {
         if name.is_empty() { continue; }
@@ -332,24 +334,62 @@ fn model_map_thumbs(mesh:&serpent_model::Mesh) -> [Option<Arc<RenderImage>>;6] {
     })
 }
 
+/// 粗糙度 / 金属度 / 环境遮蔽是灰度标量贴图：CPU 和 GPU 渲染都只读 `.r`。
+/// 这里把选中的通道摊平到 RGB，0=R（原来的行为）、1=G、2=B、3=A、4=RGB 平均。
+fn map_channel_name(channel: u8) -> &'static str {
+    match channel { 0 => "R", 1 => "G", 2 => "B", 3 => "A", _ => "RGB" }
+}
+fn apply_map_channel(texture: &mut serpent_model::Texture, channel: u8) {
+    if channel == 0 { return; }
+    for pixel in texture.pixels.chunks_exact_mut(4) {
+        let v = match channel {
+            1 => pixel[1],
+            2 => pixel[2],
+            3 => pixel[3],
+            _ => ((u32::from(pixel[0]) + u32::from(pixel[1]) + u32::from(pixel[2])) / 3) as u8,
+        };
+        pixel[0] = v; pixel[1] = v; pixel[2] = v; pixel[3] = 255;
+    }
+}
+fn is_scalar_map(kind: serpent_model::pbr::TextureKind) -> bool {
+    use serpent_model::pbr::TextureKind as K;
+    matches!(kind, K::Roughness | K::Metallic | K::Occlusion)
+}
+
+/// 参数栏图标按钮的悬浮说明。
+struct SideHint(String);
+impl Render for SideHint {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().px(px(8.)).py(px(4.)).rounded(px(5.)).bg(rgba(0x1d222bff))
+            .text_size(px(11.)).text_color(rgb(0xffffff)).child(self.0.clone())
+    }
+}
+
 impl ModelView {
     fn from_mesh(mut mesh: serpent_model::Mesh, path: &std::path::Path) -> (Self, Option<String>) {
         let camera = serpent_model::Camera::fit(&mesh.bounds());
-        let textures = serpent_model::pbr::TextureSet::for_model(path);
+        let textures = if crate::render::ext_of(path)=="sbsar" {Default::default()} else {serpent_model::pbr::TextureSet::for_model(path)};
         let apply_error = textures.apply(&mut mesh, false).err();
+        let mut map_channel = [0u8; 6];
+        if textures.packed_orm.is_some() {
+            use serpent_model::pbr::TextureKind as K;
+            if textures.get(K::Roughness).is_none() { map_channel[K::Roughness.index()] = 1; }
+            if textures.get(K::Metallic).is_none() { map_channel[K::Metallic.index()] = 2; }
+        }
         let stats = mesh.stats();
         let map_thumbs = model_map_thumbs(&mesh);
         let has_uv = mesh.has_uvs();
-        let environment = serpent_model::env::preset_environment(serpent_model::env::DEFAULT_PRESET);
-        let env_index = environment.as_ref().and_then(|_|
-            serpent_model::env::PRESETS.iter().position(|p| p.id == serpent_model::env::DEFAULT_PRESET));
+        let environment = Some(serpent_model::Environment::soft_light());
+        let mode = if has_uv && map_thumbs.iter().any(Option::is_some) {
+            serpent_model::DisplayMode::Pbr
+        } else { serpent_model::DisplayMode::Shaded };
         let morph_count = mesh.morphs.len();
         let view = Self {
-            mesh: Arc::new(mesh), camera, mode: serpent_model::DisplayMode::Shaded,
-            env_index, light_preset: 0, environment, env_background: false, ground: true,
+            mesh: Arc::new(mesh), camera, mode,
+            env_path: None, env_load: None, light_preset: 0, environment, env_background: false, ground: true,
             nav_tool: ModelNavTool::Orbit, hide_panel: false, show_info: true, edit_color: false, slider: None, middle: None, exposure: 1.0,
             tuning: serpent_model::MaterialTuning::default(), stats,
-            textures, has_uv, map_thumbs,
+            textures, has_uv, map_thumbs, map_channel,
             texture_filter: None, texture_open: None, texture_zoom: 1.0, texture_preview: None,
             material_query: String::new(),
             clip_index: 0, clip_time: 0., clip_playing: false,
@@ -357,7 +397,7 @@ impl ModelView {
             playback_speed: 1.0, posed: None, show_bones: false, selected_joint: None, selected: None,
             morph_override: vec![None; morph_count], sync_audio: None,
             hidden_materials: Vec::new(), uv_checker: false,
-            fast: false, last_change: None, viewport_size: (0,0),
+            viewport_size: (0, 0),
             dirty: true, rx: None,
         };
         (view, apply_error.map(|error| format!("贴图读取失败：{error}")))
@@ -374,19 +414,30 @@ impl ModelView {
                 if self.clip_time < from || self.clip_time >= to {next=from;}
                 if next >= to { next = from + (next - to).rem_euclid((to - from).max(1e-3)); }
                 self.clip_time = next;
-                self.invalidate(true);
+                self.invalidate_pose();
                 return true;
             }
         }
         false
     }
 
-    /// 旋转和平移可降采样，缩放保持与静止时相同的清晰度。
-    fn invalidate(&mut self, fast: bool) {
-        self.fast = fast;
+    fn invalidate(&mut self) {
         self.dirty = true;
-        self.last_change = Some(Instant::now());
+    }
+
+    // 相机和灯光变化只需重绘，保留已经上传的蒙皮网格。
+    fn invalidate_pose(&mut self) {
         self.update_pose();
+        self.invalidate();
+    }
+
+    // 同时只渲染一帧，绘制期间的输入合并到下一帧，始终使用当前视口尺寸。
+    fn begin_frame(&mut self) -> Option<(u32, u32)> {
+        if !self.dirty || self.rx.is_some() {
+            return None;
+        }
+        self.dirty = false;
+        Some(self.viewport_size)
     }
 
     /// Gizmo 点轴：把相机摆到沿该世界轴看原点的方向。
@@ -394,7 +445,7 @@ impl ModelView {
         // 切换轴向时保留当前焦点和缩放。
         self.camera.yaw = yaw;
         self.camera.pitch = pitch;
-        self.invalidate(false);
+        self.invalidate();
     }
 
     /// W：在当前显示模式上叠/去线框（yw-look 的 wireframe 快捷键）。
@@ -408,7 +459,7 @@ impl ModelView {
             M::Wireframe => M::Shaded,
             _ => M::ShadedWireframe,
         };
-        self.invalidate(false);
+        self.invalidate();
     }
 
     /// 按素材帧率逐帧步进；没有帧率元数据时回退 24fps。
@@ -420,7 +471,7 @@ impl ModelView {
         if let Some((from, to)) = self.loop_range.filter(|_| !self.cutting) { next = next.clamp(from, to); }
         self.clip_time = next;
         self.clip_playing = false;
-        self.invalidate(false);
+        self.invalidate_pose();
     }
 
     /// 按当前片段 / 时间算出变形后的网格（骨骼蒙皮 + 形态键）。
@@ -459,8 +510,7 @@ impl ModelView {
                 if armature.has_skin() {
                     let joints = armature.joint_matrices(&local);
                     // deform 基于 posed.positions（已叠加形态键），让两者可叠加。
-                    let base = posed.clone();
-                    let (positions, normals) = armature.deform(&base, &joints);
+                    let (positions, normals) = armature.deform(&posed, &joints);
                     posed.positions = positions;
                     posed.normals = normals;
                 } else {
@@ -497,11 +547,11 @@ impl ModelView {
             self.morph_override.resize(self.mesh.morphs.len(), None);
         }
         self.morph_override[index] = Some(value.clamp(0., 1.));
-        self.invalidate(false);
+        self.invalidate_pose();
     }
     fn reset_morph(&mut self, index: usize) {
         if let Some(slot) = self.morph_override.get_mut(index) { *slot = None; }
-        self.invalidate(false);
+        self.invalidate_pose();
     }
 
     /// 挂载音频到时间轴（drop 或按钮选文件）。旧音频先 abort 释放解码进程。
@@ -549,9 +599,9 @@ struct ModelView {
     mesh: Arc<serpent_model::Mesh>,
     camera: serpent_model::Camera,
     mode: serpent_model::DisplayMode,
-    /// 环境光预设下标（None = 关闭）。
-    env_index: Option<usize>,
-    /// 四种光照预设：0 默认 / 1 影棚 / 2 户外 / 3 关闭。
+    env_path: Option<PathBuf>,
+    env_load: Option<mpsc::Receiver<Result<(PathBuf,Arc<serpent_model::Environment>),String>>>,
+    /// 0 默认 / 1 影棚 / 2 户外 / 3 关闭 / 4 自选环境。
     light_preset: usize,
     environment: Option<Arc<serpent_model::env::Environment>>,
     /// 是否把环境贴图画成**背景**。默认关：环境只参与光照/反射，背景是纯色
@@ -570,6 +620,8 @@ struct ModelView {
     tuning: serpent_model::MaterialTuning,
     stats: serpent_model::Stats,
     textures: serpent_model::pbr::TextureSet,
+    /// 粗糙度 / 金属度 / 环境遮蔽取图的哪个通道（0=R 1=G 2=B 3=A 4=RGB 平均）。
+    map_channel: [u8; 6],
     map_thumbs: [Option<Arc<RenderImage>>;6],
     has_uv: bool,
     /// 贴图检查：当前按哪个通道过滤（`None` = 全部）。
@@ -610,10 +662,6 @@ struct ModelView {
     hidden_materials: Vec<u32>,
     /// UV 棋盘格检查模式（覆盖材质贴图，看 UV 拉伸/重叠）。
     uv_checker: bool,
-    /// 正在拖动：先出低分辨率帧跟手，停稳后自动补一张高清。
-    fast: bool,
-    /// 上一次改变视角/参数的时刻，用来判断「停稳」。
-    last_change: Option<Instant>,
     viewport_size: (u32,u32),
     dirty: bool,
     rx: Option<mpsc::Receiver<Result<RgbaImage, String>>>,
@@ -668,7 +716,7 @@ impl ModelView {
                 self.tuning.base_color = Some(tint);
             }
         }
-        self.invalidate(true);
+        self.invalidate();
     }
 }
 
@@ -724,6 +772,7 @@ fn frame_output_path(source: &Path, at_seconds: f64) -> PathBuf {
 #[derive(Default)]
 pub struct Viewer {
     texture_dialog: Option<TextureDialog>,
+    pick_normal_source: bool,
     map_offset: Point<Pixels>,
     map_grab: Option<Point<Pixels>>,
     map_area: Rc<Cell<Size<Pixels>>>,
@@ -736,6 +785,7 @@ pub struct Viewer {
     edit: Transform,
     channels: [bool; 4],
     crop: Option<CropDraft>,
+    dimensions_edit: Option<crate::SizeFields>,
     crop_angle: f32,
     /// 正在后台写盘（全分辨率裁切 / 保存）。有值时常显「正在保存…」。
     pub(crate) save_job: Option<edit::SaveJob>,
@@ -766,7 +816,7 @@ pub struct Viewer {
     rows: Arc<Vec<SharedString>>,
     scroll: UniformListScrollHandle,
     archive_count: Option<usize>,
-    pdf: Option<(u32, u32)>,
+    pdf: Option<pdf_reader::Reader>,
     model: Option<ModelView>,
     lut_other: Option<Clip>,
     /// 原图 / 效果两份已经上传的纹理，并排视图直接用。
@@ -880,11 +930,12 @@ impl Viewer {
     /// 模型侧栏自己的贴图入口，不能被同时打开的材质球窗口抢走。
     pub(crate) fn replace_pbr_texture(&mut self, kind: serpent_model::pbr::TextureKind, path: PathBuf) -> Result<bool, String> {
         let Some(model) = &mut self.model else { return Ok(false) };
-        let texture = if kind == serpent_model::pbr::TextureKind::Normal {
+        let mut texture = if kind == serpent_model::pbr::TextureKind::Normal {
             serpent_model::pbr::decode_normal(&path)?
         } else {
             serpent_model::pbr::decode(&path)?
         };
+        if is_scalar_map(kind) { apply_map_channel(&mut texture, model.map_channel[kind.index()]); }
         if !model.has_uv {
             return Err("模型缺少 UV，无法把这张贴图正确映射到表面".into());
         }
@@ -905,7 +956,42 @@ impl Viewer {
         model.textures.set(kind, path);
         model.stats = model.mesh.stats();
         model.show_material();
-        model.invalidate(false);
+        model.invalidate_pose();
+        self.error = None;
+        Ok(true)
+    }
+
+    /// 切换粗糙度 / 金属度 / 环境遮蔽的取值通道，并按新通道重挂当前贴图。
+    pub(crate) fn cycle_model_channel(&mut self, kind: serpent_model::pbr::TextureKind) -> Result<bool, String> {
+        let Some(model) = &mut self.model else { return Ok(false) };
+        let index = kind.index();
+        model.map_channel[index] = (model.map_channel[index] + 1) % 5;
+        // 这一槽现在没有贴图：只记下通道，等下次选图时生效。
+        if model.map_thumbs[index].is_none() { return Ok(true); }
+        let source = model.textures.get(kind).map(Path::to_owned).or_else(|| {
+            if is_scalar_map(kind) { model.textures.packed_orm.clone() } else { None }
+        });
+        let Some(path) = source else { return Ok(true) };
+        self.replace_pbr_texture(kind, path)
+    }
+
+    /// 取消某个材质通道上的贴图（只改预览里的材质，不改模型文件）。
+    pub(crate) fn clear_pbr_texture(&mut self, kind: serpent_model::pbr::TextureKind) -> Result<bool, String> {
+        let Some(model) = &mut self.model else { return Ok(false) };
+        let mut mesh = (*model.mesh).clone();
+        for material in &mut mesh.materials {
+            serpent_model::pbr::assign(material, kind, None, true);
+        }
+        mesh.analyze();
+        mesh.refresh_warnings();
+        mesh.touch();
+        model.map_thumbs = model_map_thumbs(&mesh);
+        model.mesh = Arc::new(mesh);
+        model.textures.clear_one(kind);
+        model.stats = model.mesh.stats();
+        if kind == serpent_model::pbr::TextureKind::Albedo { model.tuning.base_color = None; }
+        model.show_material();
+        model.invalidate_pose();
         self.error = None;
         Ok(true)
     }
@@ -923,6 +1009,7 @@ impl Viewer {
         for image in self.lut_pair.take().into_iter().flat_map(|(a, b)| [a, b]) {
             cx.defer(move |cx| cx.drop_image(image, None));
         }
+        if let Some(pdf)=&mut self.pdf {pdf.release(cx);}
         // 先杀解码进程：`Player::Drop` 的 kill+wait+join 在大视频上可能要等很久，
         // 而 `*self = default()` 是在界面线程上执行的。
         if let Some(player) = &mut self.player {
@@ -1237,14 +1324,8 @@ impl Viewer {
                     }
                 }
             }
-            Loaded::Pdf { clip, page, count } => {
-                // **必须 rebuild**：`base` 一非空，下面 tick 里「按帧上传」那条分支
-                // 就不会跑了（`else if self.base.is_none()`），只设 base 等于永远不
-                // 上传贴图 —— 查看器里就是一片空白（用户 2026-11-21：PDF 预览有问题）。
-                self.base = Some(Arc::new(clip.frames[0].clone()));
-                self.clip = Some(clip);
-                self.pdf = Some((page, count));
-                self.rebuild(cx);
+            Loaded::Pdf {mut clip,count,..} => {
+                self.pdf=Some(pdf_reader::Reader::new(count,clip.frames.remove(0)));
             }
             Loaded::Model { mesh } => {
                 let path = self.path.clone().unwrap_or_default();
@@ -1269,7 +1350,7 @@ impl Viewer {
     }
     pub fn set_volume(&mut self, volume:f32) {if let Some(player)=&mut self.player{player.set_volume(volume);}}
     #[cfg(debug_assertions)]
-    pub fn probe(&self)->serde_json::Value {serde_json::json!({"path":self.path,"editable":self.editable(),"player":self.player.as_ref().map(|p|p.probe()),"crop":self.crop.is_some(),"quarter":self.edit.quarter,"mirrored":self.edit.mirrored,"channels":self.channels,"zoom":self.zoom,"error":self.error,"show_frames":self.show_frames})}
+    pub fn probe(&self)->serde_json::Value {serde_json::json!({"has_image":self.image.is_some(),"pdf_page":self.pdf.as_ref().map(|p|p.current()),"path":self.path,"editable":self.editable(),"player":self.player.as_ref().map(|p|p.probe()),"crop":self.crop.is_some(),"quarter":self.edit.quarter,"mirrored":self.edit.mirrored,"channels":self.channels,"zoom":self.zoom,"error":self.error,"show_frames":self.show_frames})}
     pub fn tick(&mut self, now: Instant, cx: &mut App) -> bool {
         let mut changed = false;
         if let Some(error) = self.draw_error.borrow_mut().take() { self.error = Some(error); changed = true; }
@@ -1356,6 +1437,10 @@ impl Viewer {
             match result { Ok(loaded) => self.accept(loaded, cx), Err(error) => self.error = Some(error) }
             self.last = Some(now); changed = true;
         }
+        let area=self.area();
+        if let (Some(pdf),Some(path))=(&mut self.pdf,&self.path) {
+            return pdf.tick(area,path,cx) || changed;
+        }
         if self.pano_active() && self.pano_area != Some(self.area()) {
             self.pano_dirty = true;
         }
@@ -1426,8 +1511,27 @@ impl Viewer {
         let dpi = self.viewport_scale.get().max(1.);
         let model_area = (area_w*dpi,area_h*dpi);
         if let Some(model) = &mut self.model {
+            let loaded = model.env_load.as_ref().and_then(|rx| match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("环境图读取中断".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            });
+            if let Some(result) = loaded {
+                model.env_load = None;
+                match result {
+                    Ok((path,env)) => {
+                        model.env_path = Some(path);
+                        model.environment = Some(env);
+                        model.light_preset = 4;
+                        model.exposure = 1.;
+                        model.invalidate();
+                    }
+                    Err(e) => self.toast = Some((e,Instant::now())),
+                }
+                changed = true;
+            }
             if area_w<4. || area_h<4. { return true; }
-            let dims = model_render_size(model_area,false);
+            let dims = model_render_size(model_area);
             if dims != model.viewport_size {
                 model.viewport_size=dims;
                 model.dirty=true;
@@ -1446,7 +1550,7 @@ impl Viewer {
                 match result {
                     Ok(pixels) => {
                         // Discard frames from a previous viewport aspect while the panel is resizing.
-                        if pixels.dimensions()==dims || pixels.dimensions()==model_render_size(model_area,true) {
+                        if pixels.dimensions() == dims {
                             self.shown = pixels.dimensions();
                             self.clip=Some(Clip {frames:vec![pixels],ends:vec![Duration::from_secs(1)],description:"3D 模型".into(),hdr:None});
                             self.uploaded = None;
@@ -1456,19 +1560,7 @@ impl Viewer {
                 }
                 changed = true;
             }
-            // 停稳 ~120ms 后自动补一张高清（拖动期间 fast 帧约 3 倍速）。
-            // fast 由 invalidate(true) 置位，旋转、平移等操作走这一条，不用各自在
-            // mouse up 里收尾（滚轮没有明确的「松手」事件）。
-            let settled = model.last_change.is_some_and(|at| at.elapsed() >= Duration::from_millis(120));
-            if model.fast && settled && model.rx.is_none() {
-                model.fast = false;
-                model.last_change = Some(Instant::now());
-                model.dirty = true;
-            }
-            if model.dirty && model.rx.is_none() {
-                model.dirty = false;
-                let fast = model.fast;
-                let (width,height) = model_render_size(model_area,fast);
+            if let Some((width, height)) = model.begin_frame() {
                 // 有骨架时用变形后的顶点；无动画时 pose 为 None，直接画原网格。
                 let mesh = model.posed.clone().unwrap_or_else(|| model.mesh.clone());
                 // 材质显隐 / UV 棋盘格：在渲染副本上做，不改资源数据。
@@ -1484,13 +1576,11 @@ impl Viewer {
                         (armature.bone_segments(&local), armature.node_positions(&local))
                     }).unwrap_or_default()
                 } else { (Vec::new(), Vec::new()) };
-                // Default solid view uses neutral studio lights, independent of the PBR environment.
-                let environment = if mode.shaded() && model.light_preset==0 && !model.env_background {
-                    None
-                } else { model.environment.clone() };
+                let environment = model.environment.clone();
                 let env_background = model.env_background;
                 let ground = model.ground; let exposure = model.exposure;
-                let tuning = model.tuning;
+                let mut tuning = model.tuning;
+                tuning.unlit = model.light_preset == 3;
                 let selected_triangle = model.selected.as_ref().map(|hit| hit.triangle);
 
                 let (tx, rx) = mpsc::channel(); model.rx = Some(rx);
@@ -1524,7 +1614,7 @@ impl Viewer {
         changed
     }
     fn animated(&self) -> bool { self.player.is_some() || self.clip.as_ref().is_some_and(|clip| clip.frames.len() > 1) }
-    fn editable(&self) -> bool { self.base.is_some() && self.player.is_none() && self.pdf.is_none() && self.model.is_none() && self.lut_other.is_none() }
+    fn editable(&self) -> bool { self.base.is_some() && !self.path.as_ref().is_some_and(|p|matches!(crate::render::ext_of(p).as_str(),"blend"|"blend1"|"sbsar")) && self.player.is_none() && self.pdf.is_none() && self.model.is_none() && self.lut_other.is_none() }
     fn advance(&mut self, elapsed: Duration) {
         if let Some(clip) = &self.clip {
             if !self.paused && clip.frames.len() > 1 {
@@ -1543,7 +1633,7 @@ impl Viewer {
         else if self.animated() { self.paused = !self.paused; }
         self.last = Some(Instant::now());
     }
-    fn set_paused(&mut self, paused: bool) {
+    pub(crate) fn set_paused(&mut self, paused: bool) {
         if let Some(player) = &mut self.player { player.set_paused(paused); }
         self.paused = paused; self.last = Some(Instant::now());
     }
@@ -1611,13 +1701,13 @@ impl Viewer {
         if self.shown.0 > 0 && self.shown.1 > 0 { self.shown } else { self.dimensions() }
     }
     fn zoom_by(&mut self, factor: f32) {
-        if let Some(model) = &mut self.model { model.camera.zoom(1. / factor); model.invalidate(false); return; }
+        if let Some(model) = &mut self.model { model.camera.zoom(1. / factor); model.invalidate(); return; }
         let old = self.scale(self.area()); let new = (old * factor).clamp(0.01, 32.);
         self.pan = (self.pan.0 * new / old, self.pan.1 * new / old); self.zoom = Some(new);
     }
     fn reset_view(&mut self) {
         self.zoom = None; self.pan = (0., 0.);
-        if let Some(model) = &mut self.model { model.camera.reset(&model.mesh.bounds()); model.invalidate(false); }
+        if let Some(model) = &mut self.model { model.camera.reset(&model.mesh.bounds()); model.invalidate(); }
     }
 
     /// 视口点击 → 拾取当前 posed 网格最近的面。
@@ -1646,7 +1736,7 @@ impl Viewer {
         let has = hit.is_some();
         if let Some(model) = &mut self.model {
             model.selected = hit;
-            model.invalidate(false);
+            model.invalidate();
         }
         has
     }
@@ -1657,17 +1747,11 @@ impl Viewer {
         let Some(hit) = &model.selected else { return };
         model.camera.target = hit.point;
         model.camera.distance = (model.mesh.bounds().radius().max(1e-3) * 0.9).max(1e-2);
-        model.invalidate(false);
+        model.invalidate();
     }
 
-    fn turn_page(&mut self, delta: isize) {
-        if self.loader.is_some() { return; }
-        if let (Some((page, count)), Some(path)) = (self.pdf, self.path.clone()) {
-            let next = page.saturating_add_signed(delta as i32).min(count.saturating_sub(1));
-            if next == page { return; }
-            self.error = None;
-            self.loader = Some(Loader::spawn(move |cancel| preview::pdf_page(&path, next, cancel).map(|clip| Loaded::Pdf { clip, page: next, count })));
-        }
+    fn turn_page(&mut self, delta:isize) {
+        if let Some(pdf)=&mut self.pdf {pdf.turn(delta);}
     }
 
     // ---------------------------------------------------------------- 360 全景
@@ -1680,7 +1764,7 @@ impl Viewer {
             self.pano_layout_forced = false;
             self.pano_layout = crate::pano::Layout::Equirect;
             self.pano_view = crate::pano::View::default();
-            self.crop = None; self.zoom = None; self.pan = (0., 0.);
+            self.dimensions_edit=None; self.crop = None; self.zoom = None; self.pan = (0., 0.);
             if let Some(frame) = self.last_video_frame.clone() {
                 match Self::video_equirect(&frame, None) {
                     Ok(source) => { self.pano_src = Some(source); self.rebuild_pano(cx); }
@@ -1714,7 +1798,7 @@ impl Viewer {
         self.pano_on = true;
         self.pano_video = false;
         self.pano_layout_forced = false;
-        self.crop = None;
+        self.dimensions_edit=None; self.crop = None;
         self.zoom = None;
         self.pan = (0., 0.);
         self.pano_view = crate::pano::View::default();
@@ -1815,7 +1899,23 @@ impl Viewer {
 
     // ---------------------------------------------------------------- 编辑动作
 
+    pub(crate) fn editing_dimensions(&self)->bool { self.crop.is_some() && self.dimensions_edit.is_some() }
+    pub(crate) fn close_dimensions(&mut self){ self.dimensions_edit=None; }
+    pub(crate) fn apply_dimensions(&mut self,cx:&App)->bool {
+        let Some((w,h))=self.dimensions_edit.as_ref().and_then(|f|f.values(cx)) else{return false};
+        let (dw,dh)=self.dimensions();
+        if w>dw || h>dh {return false;}
+        if let Some(c)=&mut self.crop {
+            c.rect=pixel_crop(c.rect,(dw,dh),(w,h));
+            c.origin=c.rect;
+            c.grab=None;
+        }
+        self.close_dimensions();
+        true
+    }
+
     fn begin_crop(&mut self) {
+        self.close_dimensions();
         self.zoom = None; self.pan = (0., 0.);
         self.channels_open = false;
         self.crop_angle = 0.;
@@ -1829,13 +1929,14 @@ impl Viewer {
         ((f32::from(p.x - rect.origin.x) / w).clamp(-0.2, 1.2), (f32::from(p.y - rect.origin.y) / h).clamp(-0.2, 1.2))
     }
     fn cancel_crop(&mut self, cx: &mut App) {
-        self.crop = None;
+        self.dimensions_edit=None; self.crop = None;
         if self.crop_angle != 0. {
             self.crop_angle = 0.;
             self.rebuild(cx);
         }
     }
     fn crop_begin(&mut self, p: Point<Pixels>) {
+        self.close_dimensions();
         let point = self.normalize_at(p);
         let Some(draft) = &mut self.crop else { return };
         let grab = edit::hit_handle(draft.rect, point, 0.018);
@@ -1890,8 +1991,9 @@ impl Viewer {
     /// 这里立刻退出裁切模式并给一句「正在保存」，是因为写盘要几秒；
     /// 早先同步写盘，界面僵住、任何反馈都没有，用户以为操作被取消了。
     fn confirm_crop(&mut self, _cx: &mut App) {
+        if self.editing_dimensions() && !self.apply_dimensions(_cx) {return;}
         let (Some(draft), Some(path)) = (self.crop, self.path.clone()) else { return };
-        self.crop = None;
+        self.dimensions_edit=None; self.crop = None;
         self.crop_rect_backup = Some(draft.rect);
         self.save_job = Some(edit::SaveJob::spawn(path, Some((draft.rect,self.crop_angle)), self.edit, self.channels, self.crop_overwrite));
         self.toast = Some(("正在按原分辨率保存…".into(), Instant::now()));
@@ -1925,9 +2027,16 @@ impl Viewer {
     /// 通道保存：同样走全分辨率（`base` 只是显示用的降采样副本）。
     fn save_current(&mut self, _cx: &mut App) {
         let Some(path) = self.path.clone() else { return };
+        if self.save_job.is_some() { return; }
         self.save_job = Some(edit::SaveJob::spawn(path, None, self.edit, self.channels, false));
-        self.toast = Some(("正在保存…".into(), Instant::now()));
+        self.toast = Some(("正在导出当前通道画面…".into(), Instant::now()));
         self.last = Some(Instant::now());
+    }
+
+    /// 右键 R/G/B/A：单独显示该通道（再右键同一个恢复全部）。
+    fn solo_channel(&mut self, index: usize, cx: &mut App) {
+        self.channels = edit::toggle_solo(self.channels, index);
+        self.rebuild(cx);
     }
 
     /// 这个预览有没有「当前帧」可以另存：视频（有视频流）、GIF 动图、图片序列。
@@ -2000,11 +2109,11 @@ static PLAY_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 /// 旋转探针只触发一次。
 static PROBE_ROTATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn model_render_size((w,h):(f32,f32),fast:bool)->(u32,u32) {
-    if w<4. || h<4. { return if fast {(400,300)} else {(800,600)}; }
-    let limit=if fast {550.} else {1280.};
-    let scale=(limit/w.max(h)).min(if fast {0.75} else {1.0});
-    ((w*scale).round().max(1.) as u32,(h*scale).round().max(1.) as u32)
+// 交互与静止共用同一像素预算，避免拖动时反复切换渲染目标。
+fn model_render_size((w, h): (f32, f32)) -> (u32, u32) {
+    if w < 4. || h < 4. { return (800, 600); }
+    let scale = (1280. / w.max(h)).min(1.);
+    ((w * scale).round().max(1.) as u32, (h * scale).round().max(1.) as u32)
 }
 
 fn fit_scale(dimensions: (u32, u32), area: (f32, f32)) -> f32 {
@@ -2106,7 +2215,7 @@ fn text_rows(text: &str) -> Vec<TextRow> {
 }
 
 struct TextureDialog {
-    kind:serpent_model::pbr::TextureKind,
+    kind:Option<serpent_model::pbr::TextureKind>,
     dir:PathBuf,
     items:Vec<(PathBuf,bool)>,
     rx:Option<mpsc::Receiver<Result<Vec<(PathBuf,bool)>,String>>>,
@@ -2114,12 +2223,14 @@ struct TextureDialog {
     page:usize,
 }
 impl TextureDialog {
-    fn open(kind:serpent_model::pbr::TextureKind,dir:PathBuf)->Self {
+    fn open(kind:Option<serpent_model::pbr::TextureKind>,dir:PathBuf)->Self {
         let (tx,rx)=mpsc::channel();
         let path=dir.clone();
         std::thread::spawn(move||{
             let result=crate::backend::read_dir(&path).map(|entries|entries.into_iter()
-                .filter(|e|e.dir || crate::tile::is_image(&e.path)).map(|e|(e.path,e.dir)).collect())
+                .filter(|e| e.dir || if kind.is_some() {crate::tile::is_image(&e.path)}
+                    else {matches!(serpent_model::ext_of(&e.path).as_str(),"hdr" | "exr")})
+                .map(|e|(e.path,e.dir)).collect())
                 .map_err(|e|e.to_string());
             let _=tx.send(result);
         });
@@ -2129,6 +2240,7 @@ impl TextureDialog {
 impl Root {
     fn texture_browser(&mut self,cx:&mut Context<Self>)->Option<Div>{
         let d=self.viewer.media.texture_dialog.as_ref()?;
+        let converting=self.viewer.media.pick_normal_source && d.kind==Some(serpent_model::pbr::TextureKind::Normal);
         let pal=self.pal();
         let (kind,page,dir)=(d.kind,d.page,d.dir.clone());
         let total=d.items.len().div_ceil(24).max(1);
@@ -2162,7 +2274,22 @@ impl Root {
             tile=tile.child(pic).child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name))
                 .on_click(cx.listener(move|s,_,_,cx|{
                     if folder {s.viewer.media.texture_dialog=Some(TextureDialog::open(kind,path.clone()));}
-                    else {s.viewer.media.texture_dialog=None;s.apply_model_map(kind,path.clone(),cx);}
+                    else {
+                        s.viewer.media.texture_dialog=None;
+                        if converting {
+                            s.open_normal_convert(vec![path.clone()],cx);
+                        } else if let Some(kind)=kind {
+                            s.apply_model_map(kind,path.clone(),cx);
+                        } else if let Some(model)=&mut s.viewer.media.model {
+                            let (tx,rx)=mpsc::channel();
+                            model.env_load=Some(rx);
+                            let file=path.clone();
+                            std::thread::spawn(move || {
+                                let result=serpent_model::Environment::from_file(&file).map(|env|(file,env));
+                                let _=tx.send(result);
+                            });
+                        }
+                    }
                     cx.notify();
                 }));
             grid=grid.child(tile);
@@ -2179,7 +2306,11 @@ impl Root {
         let offset = limit(self.viewer.media.map_offset, area.get());
         let title=div().flex().items_center().gap(px(8.))
             .child(div().flex_1().h(px(24.)).cursor(CursorStyle::OpenHand)
-                .child(format!("选择贴图 · {}",crate::i18n::tr(kind.label())))
+                .child(match kind {
+                    Some(_) if converting=>crate::i18n::tr("选择法线源图").to_owned(),
+                    Some(k)=>format!("选择贴图 · {}",crate::i18n::tr(k.label())),
+                    None=>crate::i18n::tr("选择环境图 · HDR / EXR").to_owned(),
+                })
                 .on_mouse_down(MouseButton::Left, cx.listener(|s,e:&MouseDownEvent,_,cx| {
                     let v=&mut s.viewer.media;
                     v.map_grab=Some(e.position-v.map_offset);
@@ -2444,7 +2575,7 @@ impl Root {
                 .ml(px(if p > 0.01 { gap_w } else { 8. }))
                 .text_size(px(11.5)).text_color(rgb(pal.weak)).child(format!("{position} / {total}")))
             .child(div().flex_1());
-        if let Some((width,height))=self.nav.selected.as_ref().and_then(|p|self.thumb.dims.get(p)).copied().filter(|_|self.grid_state.center_w>=600. || self.viewer.media.player.is_some()) {
+        if let Some((width,height))=self.nav.selected.as_ref().and_then(|p|self.thumb.dims.get(p)).copied().filter(|_|self.viewer.media.pdf.is_none() && (self.grid_state.center_w>=600. || self.viewer.media.player.is_some())) {
             bar=bar.child(div().flex_shrink_0().ml(px(8.)).text_size(px(11.)).text_color(rgb(pal.weak)).child(format!("{width}×{height}")));
         }
         // 工具胶囊：**长度直接按内容变，不做宽度插值/裁剪**。
@@ -2526,6 +2657,7 @@ impl Root {
                     let label=if delta==0. {format!("{}° ↺", self.viewer.media.crop_angle)} else {format!("{delta:+}°")};
                     self.button(id,label).px(px(5.)).on_click(cx.listener(move |s,_,_,cx| {
                         let media=&mut s.viewer.media;
+                        media.close_dimensions();
                         media.crop_angle=if delta==0. {0.} else {(media.crop_angle+delta+540.)%360.-180.};
                         media.zoom=None;
                         media.pan=(0.,0.);
@@ -2624,13 +2756,10 @@ impl Root {
             pill = pill.child(self.tool_seg("tool-copy", "copy", false, 14.0).on_click(cx.listener(|s, _, _, cx| s.copy_preview(cx))));
         }
         if self.viewer.media.pdf.is_some() {
-            let (page, count) = self.viewer.media.pdf.unwrap_or((0, 1));
-            pill = pill.child(self.tool_seg("tool-page-up", "chevron-left", false, 13.0).on_click(cx.listener(move |s, _, _, cx| {
-                if page > 0 { s.viewer.media.turn_page(-1); cx.notify(); }
-            })));
-            pill = pill.child(self.tool_seg("tool-page-down", "chevron-right", false, 13.0).on_click(cx.listener(move |s, _, _, cx| {
-                if page + 1 < count { s.viewer.media.turn_page(1); cx.notify(); }
-            })));
+            grouped=true;
+            pill=pill.child(self.tool_seg("tool-page-up","chevron-left",false,13.).on_click(cx.listener(|s,_,_,cx|{s.viewer.media.turn_page(-1);cx.notify();})))
+                .child(self.pdf_page_button(cx))
+                .child(self.tool_seg("tool-page-down","chevron-right",false,13.).on_click(cx.listener(|s,_,_,cx|{s.viewer.media.turn_page(1);cx.notify();})));
         }
         // 模型的显示模式**不再放在顶栏**：右侧参数栏的「显示模式」列表才是唯一入口，
         // 顶栏再挂一颗写着「线框 / PBR + 线框」的文字按钮只是重复，而且按钮文字宽度
@@ -2646,7 +2775,7 @@ impl Root {
                 })));
             grouped = true;
         }
-        let can_fullscreen = video_360 || self.viewer.media.animated() || self.viewer.media.image.is_some();
+        let can_fullscreen = self.viewer.media.pdf.is_some() || video_360 || self.viewer.media.animated() || self.viewer.media.image.is_some();
         if video_360 || can_fullscreen {
             if grouped { pill = pill.child(divider()); }
             grouped = true;
@@ -2717,8 +2846,10 @@ impl Root {
             .items_center()
             .gap(px(5.))
             .occlude()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
         // 用户给的是 egui 那排**横向 R/G/B/A 彩色方块**，不是竖排「R · 红」列表。
+        // 左键开关单个通道；右键单独显示该通道（再右键一次恢复全部）。
         for (index, (label, color)) in [("R", 0xc0504d_u32), ("G", 0x4fa96a), ("B", 0x4f7fd0), ("A", 0x8a8f96)].iter().enumerate() {
             let on = self.viewer.media.channels[index];
             // 关掉的那一档压暗，一眼能看出状态；不是整块消失。
@@ -2738,6 +2869,12 @@ impl Root {
                     .cursor_pointer()
                     .text_size(px(12.5))
                     .text_color(rgb(if on { 0xffffff } else { pal.weak }))
+                    .tooltip(|_, cx| cx.new(|_| SideHint("左键：开关该通道 · 右键：单独显示该通道（再右键一次恢复全部）".to_string())).into())
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |s, _, _, cx| {
+                        s.viewer.media.solo_channel(index, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.viewer.media.channels[index] = !on;
                         s.viewer.media.rebuild(cx);
@@ -2746,6 +2883,31 @@ impl Root {
                     .child(*label),
             );
         }
+        // 导出当前：把当前通道显示的结果按原图全分辨率另存为 PNG（不碰原图）。
+        panel = panel
+            .child(div().w(px(1.)).h(px(16.)).bg(rgb(pal.line)))
+            .child(
+                div()
+                    .id("channel-export-current")
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .bg(rgb(pal.widget))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(rgb(pal.text))
+                    .hover(move |d| d.bg(rgb(pal.hover)).text_color(rgb(pal.accent)))
+                    .tooltip(|_, cx| cx.new(|_| SideHint("按当前显示的通道画面以全分辨率导出 PNG（另存到原图同目录，不覆盖原图）".to_string())).into())
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.viewer.media.save_current(cx);
+                        cx.notify();
+                    }))
+                    .child(icon("download", 13., pal.accent))
+                    .child("导出当前"),
+            );
         panel
     }
     /// 360 的源布局菜单（右键 pano 那一格打开）。
@@ -2869,6 +3031,10 @@ impl Root {
             if let Some(warning) = &player.warning {
                 panel = panel.child(div().px(px(12.)).py(px(2.)).text_size(px(11.5)).text_color(rgb(0xeacb89)).child(warning.clone()));
             }
+        }
+        if self.viewer.media.pdf.is_some() {
+            let panel=panel.child(self.pdf_view(cx));
+            return self.finish_panel(panel,cx);
         }
         // 文本 / 压缩包目录：编辑类工具不出现，只给一排说明 + 虚拟列表。
         if self.viewer.media.text.is_some() || self.viewer.media.archive_count.is_some() {
@@ -3079,7 +3245,6 @@ impl Root {
                 .on_click(cx.listener(|s, _, _, cx| {
                     if let Some(m) = &mut s.viewer.media.model {
                         m.clip_playing = !m.clip_playing;
-                        m.last_change = Some(Instant::now());
                     }
                     cx.notify();
                 }))
@@ -3093,7 +3258,7 @@ impl Root {
                     if let Some(m) = &mut s.viewer.media.model {
                         m.clip_index = (m.clip_index + clip_count - 1) % clip_count.max(1);
                         m.loop_range=None; m.cutting=false;
-                        m.clip_time = 0.; m.update_pose(); m.invalidate(false);
+                        m.clip_time = 0.; m.invalidate_pose();
                     }
                     cx.notify();
                 })).child("◀"),
@@ -3103,7 +3268,7 @@ impl Root {
                 .on_click(cx.listener(move |s, _, _, cx| {
                     if let Some(m) = &mut s.viewer.media.model {
                         m.clip_index = (m.clip_index + 1) % clip_count.max(1);
-                        m.clip_time = 0.; m.update_pose(); m.invalidate(false);
+                        m.clip_time = 0.; m.invalidate_pose();
                         m.loop_range=None; m.cutting=false;
                     }
                     cx.notify();
@@ -3123,7 +3288,7 @@ impl Root {
                                 .and_then(|a| a.clips.get(m.clip_index)).map(|c| c.duration).unwrap_or(0.);
                             m.clip_time = (m.clip_time + step / fps).clamp(0., d);
                             m.clip_playing = false;
-                            m.update_pose(); m.invalidate(false);
+                            m.invalidate_pose();
                         }
                         cx.notify();
                     })).child(label),
@@ -3171,7 +3336,7 @@ impl Root {
                     let d = m.mesh.armature.as_ref()
                         .and_then(|a| a.clips.get(m.clip_index)).map(|c| c.duration).unwrap_or(0.);
                     m.clip_time = ratio * d;
-                    m.invalidate(false);
+                    m.invalidate_pose();
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -3184,12 +3349,12 @@ impl Root {
             track = track.child(
                 div().absolute().top_0().h_full().left(gpui::relative(a))
                     .w(gpui::relative((b - a).max(0.)))
-                    .bg(rgba((pal.active << 8) | 0x44)).occlude(),
+                    .bg(rgba(0x22c55e7a)).occlude(),
             );
             for (handle, ratio) in [(LoopHandle::Start, a), (LoopHandle::End, b)] {
                 track = track.child(
                     div().absolute().top_0().h_full().w(px(8.)).left(gpui::relative(ratio))
-                        .bg(rgb(pal.accent)).occlude().cursor_pointer()
+                        .bg(rgb(0x22c55e)).occlude().cursor_pointer()
                         .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| {
                             if let Some(m) = &mut s.viewer.media.model { m.loop_drag = Some(handle); }
                             cx.stop_propagation();
@@ -3276,6 +3441,10 @@ impl Root {
         let Some(model) = &self.viewer.media.model else { return div().id("model-side-empty") };
         let mode = model.mode;
         let light_preset = model.light_preset;
+        let env_label = if model.env_load.is_some() { crate::i18n::tr("正在读取…").to_owned() }
+            else if light_preset==4 {
+                model.env_path.as_deref().and_then(Path::file_name).unwrap_or_default().to_string_lossy().into_owned()
+            } else {crate::i18n::tr("自选 HDR / EXR…").to_owned()};
         let show_bones = model.show_bones;
         let uv_checker = model.uv_checker;
         let hidden_materials = model.hidden_materials.clone();
@@ -3318,7 +3487,7 @@ impl Root {
             let c = |v: f32| (v.clamp(0., 1.) * 255.) as u32;
             (if m.name.is_empty() { crate::i18n::tr("（未命名）").into() } else { m.name.clone() },
              (c(m.base_color[0]) << 16) | (c(m.base_color[1]) << 8) | c(m.base_color[2]),
-             m.metallic, m.roughness, m.texture.is_some())
+             tuning.metallic.unwrap_or(m.metallic), tuning.roughness.unwrap_or(m.roughness), m.texture.is_some())
         }).collect();
         let head = |text: String| div().flex_shrink_0().pt(px(9.)).pb(px(5.)).text_size(px(11.5)).text_color(rgb(pal.text)).child(text);
         // 参数栏做成**一张圆角卡片**框住内容（用户 2026-12-10：「做成圆角矩形框住
@@ -3339,6 +3508,7 @@ impl Root {
             &[M::Occlusion, M::Emissive],
         ];
         for group in modes {
+            let is_uv_row = group.contains(&M::Uv);
             let mut line = row();
             for &candidate in group {
                 let index = candidate as usize;
@@ -3350,8 +3520,8 @@ impl Root {
                     _ => candidate.label(),
                 };
                 let active = mode == candidate;
-                line = line.child(div().id(("model-mode", index))
-                    .flex().items_center().flex_1().min_w_0().h(px(30.)).gap(px(4.)).px(px(4.))
+                let button = div().id(("model-mode", index))
+                    .flex().items_center().min_w_0().h(px(30.)).gap(px(4.)).px(px(4.))
                     .cursor_pointer().rounded(px(6.)).text_size(px(10.5)).whitespace_nowrap()
                     .bg(rgb(if active {pal.active} else {pal.widget}))
                     .border_1().border_color(rgb(if active {pal.accent} else {pal.widget}))
@@ -3361,7 +3531,29 @@ impl Root {
                     .child(crate::i18n::tr(label))
                     .on_click(cx.listener(move |s,_,_,cx| {
                         if let Some(m) = &mut s.viewer.media.model {
-                            m.mode = candidate; m.uv_checker = false; m.invalidate(false);
+                            m.mode = candidate; m.uv_checker = false; m.invalidate();
+                        }
+                        cx.notify();
+                    }));
+                line = line.child(if is_uv_row { button.w(px(50.)) } else { button.flex_1() });
+            }
+            // UV 棋盘格从「辅助」挪到 UV 着色模式旁边。
+            if is_uv_row {
+                line = line.child(div().id("model-uv-checker")
+                    .flex().items_center().flex_1().min_w_0().h(px(30.)).gap(px(3.)).px(px(4.))
+                    .cursor_pointer().rounded(px(6.)).text_size(px(10.5)).whitespace_nowrap().overflow_hidden()
+                    .bg(rgb(if uv_checker {pal.active} else {pal.widget}))
+                    .border_1().border_color(rgb(if uv_checker {pal.accent} else {pal.widget}))
+                    .text_color(rgb(if uv_checker {pal.accent} else {pal.text}))
+                    .hover(move |d| d.bg(rgb(pal.hover)))
+                    .tooltip(|_, cx| cx.new(|_| SideHint(crate::i18n::tr("UV 棋盘格").to_string())).into())
+                    .child(img(mode_ball::uv_checker_swatch()).size(px(20.)).flex_shrink_0())
+                    .child(crate::i18n::tr("UV 棋盘格"))
+                    .on_click(cx.listener(|s,_,_,cx| {
+                        if let Some(m) = &mut s.viewer.media.model {
+                            m.uv_checker = !m.uv_checker;
+                            if m.uv_checker { m.mode = serpent_model::DisplayMode::Pbr; }
+                            m.invalidate();
                         }
                         cx.notify();
                     })));
@@ -3378,8 +3570,8 @@ impl Root {
         }
         side = side.child(head(crate::i18n::tr("光照").to_string()));
         const LIGHTS: [(&str, Option<&str>, f32); 4] = [
-            ("默认", Some(serpent_model::env::DEFAULT_PRESET), 1.0),
-            ("影棚", Some("ferndale-studio-03"), 1.25),
+            ("默认", None, 1.0),
+            ("影棚", Some("ferndale-studio-03"), 1.0),
             ("户外", Some("pergola-walkway"), 1.0),
             ("关闭", None, 1.0),
         ];
@@ -3392,40 +3584,52 @@ impl Root {
             ).flex_1().px(px(0.)).justify_center().text_size(px(10.)).on_click(cx.listener(move |s, _, _, cx| {
                 if let Some(m) = &mut s.viewer.media.model {
                     m.light_preset = index;
-                    m.environment = preset_id.and_then(serpent_model::env::preset_environment);
-                    m.env_index = preset_id.and_then(|id| {
-                        serpent_model::env::PRESETS.iter().position(|p| p.id == id)
-                    });
+                    m.env_load = None;
+                    m.environment = if index==0 { Some(serpent_model::Environment::soft_light()) }
+                        else { preset_id.and_then(serpent_model::env::preset_environment) };
                     m.exposure = exposure;
-                    m.invalidate(false);
+                    m.invalidate();
                 }
                 cx.notify();
             })));
         }
         side = side.child(lights)
-            .child(row().items_center()
-                .child(self.side_select("model-env-bg", crate::i18n::tr("环境背景"), env_background, pal)
-                    .on_click(cx.listener(|s,_,_,cx| {
-                        if let Some(m) = &mut s.viewer.media.model { m.env_background = !m.env_background; m.invalidate(false); }
+            .child(self.side_select("model-hdr", "", light_preset==4, pal).gap(px(5.))
+                .child(icon("folder",13.,pal.weak))
+                .child(div().flex_1().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(env_label))
+                .on_click(cx.listener(|s,_,_,cx| {
+                    let v=&mut s.viewer.media;
+                    let dir=v.model.as_ref().and_then(|m|m.env_path.as_deref()).or(v.path.as_deref())
+                        .and_then(Path::parent).map(Path::to_owned);
+                    if let Some(dir)=dir {
+                        v.map_offset=Default::default();
+                        v.map_grab=None;
+                        v.texture_dialog=Some(TextureDialog::open(None,dir));
                         cx.notify();
-                    })))
-                .child(div().text_size(px(10.)).text_color(rgb(pal.weak)).child(crate::i18n::tr("曝光")))
+                    }
+                })))
+            // 环境背景独占一行（带眼睛开关图标），曝光滑轨再单独一行拉满，不再挤在一起。
+            .child(row().items_center().pt(px(3.))
+                .child(self.side_select("model-env-bg", "", env_background, pal)
+                    .flex_1().justify_center().gap(px(5.))
+                    .child(icon(if env_background { "eye" } else { "eye-off" }, 13., if env_background { pal.text } else { pal.weak }))
+                    .child(crate::i18n::tr("环境背景"))
+                    .on_click(cx.listener(|s,_,_,cx| {
+                        if let Some(m) = &mut s.viewer.media.model { m.env_background = !m.env_background; m.invalidate(); }
+                        cx.notify();
+                    }))))
+            .child(row().items_center().gap(px(6.))
+                .child(div().flex_shrink_0().text_size(px(10.5)).text_color(rgb(pal.weak)).child(crate::i18n::tr("曝光")))
                 .child(self.model_slider("model-exposure",ModelSlider::Exposure,exposure,pal.accent,cx)));
         side = side.child(head(crate::i18n::tr("辅助").to_string()));
-        side = side.child(row().child(self.side_select("model-bones", crate::i18n::tr("骨骼 (B)"), show_bones, pal)
+        side = side.child(row().child(self.side_select("model-bones", "", show_bones, pal)
+            .flex_1().justify_center().gap(px(5.))
+            .child(icon("bones", 14., 0x22c55e))
+            .child(div().child(crate::i18n::tr("骨骼 (B)")))
             .on_click(cx.listener(|s, _, _, cx| {
                 if let Some(m) = &mut s.viewer.media.model {
                     m.show_bones = !m.show_bones;
-                    m.invalidate(false);
-                }
-                cx.notify();
-            })))
-            .child(self.side_select("model-uv-checker", crate::i18n::tr("UV 棋盘格"), uv_checker, pal)
-            .on_click(cx.listener(|s, _, _, cx| {
-                if let Some(m) = &mut s.viewer.media.model {
-                    m.uv_checker = !m.uv_checker;
-                    if m.uv_checker { m.mode = serpent_model::DisplayMode::Pbr; }
-                    m.invalidate(false);
+                    m.invalidate();
                 }
                 cx.notify();
             }))));
@@ -3448,7 +3652,7 @@ impl Root {
                                     m.camera.distance = (m.mesh.bounds().radius().max(1e-3) * 0.9).max(1e-2);
                                 }
                             }
-                            m.invalidate(false);
+                            m.invalidate();
                         }
                         cx.notify();
                     })));
@@ -3523,7 +3727,7 @@ impl Root {
                 })));
             side = side.child(self.side_select("model-clear-sel", crate::i18n::tr("清除选中 (Esc)"), false, pal)
                 .on_click(cx.listener(|s, _, _, cx| {
-                    if let Some(m) = &mut s.viewer.media.model { m.selected = None; m.invalidate(false); }
+                    if let Some(m) = &mut s.viewer.media.model { m.selected = None; m.invalidate(); }
                     cx.notify();
                 })));
         } else {
@@ -3535,7 +3739,7 @@ impl Root {
             .child(self.side_select("reset-material",crate::i18n::tr("重置"),false,pal)
                 .on_click(cx.listener(|s,_,_,cx| {
                     if let Some(m) = &mut s.viewer.media.model {
-                        m.tuning = Default::default(); m.edit_color = false; m.invalidate(false);
+                        m.tuning = Default::default(); m.edit_color = false; m.invalidate();
                     }
                     cx.notify();
                 }))));
@@ -3553,8 +3757,28 @@ impl Root {
             } else {
                 well = well.child(icon(if mapped { "check" } else { "plus" }, 14., if mapped { pal.accent } else { pal.weak }));
             }
-            let mut controls = div().flex_1().min_w_0().flex().flex_col()
+            let mut title = div().flex().items_center().gap(px(4.))
                 .child(div().text_size(px(10.5)).text_color(rgb(pal.text)).child(crate::i18n::tr(kind.label())));
+            if is_scalar_map(kind) {
+                title = title.child(div().id(("model-channel", kind.index())).h(px(16.)).px(px(4.))
+                    .flex().items_center().rounded(px(3.)).cursor_pointer().bg(rgb(pal.widget))
+                    .text_size(px(9.)).text_color(rgb(pal.weak)).hover(move |d| d.bg(rgb(pal.hover)))
+                    .tooltip(|_, cx| cx.new(|_| SideHint(crate::i18n::tr("贴图取值通道 · 点击切换 R / G / B / A / RGB 平均").to_string())).into())
+                    .child(format!("通道 {}", map_channel_name(model.map_channel[kind.index()])))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let result = s.viewer.media.cycle_model_channel(kind);
+                        s.status_bad = result.is_err();
+                        s.status = match result {
+                            Ok(true) => s.viewer.media.model.as_ref()
+                                .map(|m| format!("{}贴图取值通道：{}", kind.label(), map_channel_name(m.map_channel[kind.index()])))
+                                .unwrap_or_default(),
+                            Ok(false) => "当前没有可切换通道的模型贴图".into(),
+                            Err(error) => format!("切换通道失败：{error}"),
+                        };
+                        cx.notify();
+                    })));
+            }
+            let mut controls = div().flex_1().min_w_0().flex().flex_col().child(title);
             if kind == K::Albedo {
                 let [red,green,blue] = tint.map(|n| (n.clamp(0.,1.)*255.).round() as u32);
                 let color = (red<<16) | (green<<8) | blue;
@@ -3586,6 +3810,46 @@ impl Root {
                     controls = controls.child(div().text_size(px(9.5)).text_color(rgb(pal.weak)).child(crate::i18n::tr("拖入图片替换")));
                 }
             }
+            if kind == K::Normal {
+                let mut actions = row().pt(px(4.)).gap(px(3.));
+                for (id,icon_name,label,active,green) in [
+                    ("model-flip-g","flip-h","反转 G",tuning.flip_normal_green,true),
+                    ("model-build-z","channels","重建蓝通道",tuning.reconstruct_normal_z,false),
+                ] {
+                    let hint = crate::i18n::tr(label).to_owned();
+                    actions = actions.child(self.side_select(id,"",active,pal)
+                        .px(px(0.)).w(px(24.)).h(px(24.)).justify_center()
+                        .tooltip(move |_, cx| cx.new(|_| SideHint(hint.clone())).into())
+                        .child(icon(icon_name,13.,if active {pal.accent} else {pal.weak}))
+                        .on_click(cx.listener(move|s,_,_,cx|{
+                            if let Some(m)=&mut s.viewer.media.model {
+                                if green {m.tuning.flip_normal_green = !active;}
+                                else {m.tuning.reconstruct_normal_z = !active;}
+                                m.show_material();
+                                m.invalidate();
+                            }
+                            cx.notify();
+                        })));
+                }
+                let source = model.textures.get(kind).map(Path::to_owned);
+                actions = actions.child(self.side_select("model-save-normal","",false,pal)
+                    .px(px(0.)).w(px(24.)).h(px(24.)).justify_center()
+                    .tooltip(|_, cx| cx.new(|_| SideHint(crate::i18n::tr("转换…").to_string())).into())
+                    .child(icon("refresh",13.,pal.weak))
+                    .on_click(cx.listener(move|s,_,_,cx|{
+                        if let Some(file)=source.as_ref().filter(|p|p.is_file()) {
+                            s.open_normal_convert(vec![file.clone()],cx);
+                        } else if let Some(dir)=s.viewer.media.path.as_ref().and_then(|p|p.parent()).map(Path::to_owned) {
+                            let v=&mut s.viewer.media;
+                            v.map_offset=Default::default();
+                            v.map_grab=None;
+                            v.pick_normal_source=true;
+                            v.texture_dialog=Some(TextureDialog::open(Some(kind),dir));
+                            cx.notify();
+                        }
+                    })));
+                controls = controls.child(actions);
+            }
             let hovered = self.drag.drag_target == crate::DropTarget::ModelMap(kind.index());
             side = side.child(div().w_full().flex_shrink_0().mb(px(4.)).py(px(5.)).px(px(6.)).rounded(px(6.)).border_1().border_color(rgb(if hovered { pal.accent } else { pal.line })).bg(rgb(pal.card)).flex().flex_col().gap(px(2.))
                 .id(("model-pbr", kind.index()))
@@ -3611,10 +3875,19 @@ impl Root {
                         if let Some(dir)=s.viewer.media.path.as_ref().and_then(|p|p.parent()){
                             s.viewer.media.map_offset=Default::default();
                             s.viewer.media.map_grab=None;
-                            s.viewer.media.texture_dialog=Some(TextureDialog::open(kind,dir.to_owned()));
+                            s.viewer.media.pick_normal_source=false;
+                            s.viewer.media.texture_dialog=Some(TextureDialog::open(Some(kind),dir.to_owned()));
                             cx.notify();
                         }
-                    }))).child(controls)));
+                    }))).child(controls).when(mapped, |d| d.child(
+                        div().id(("model-map-clear", kind.index())).w(px(20.)).h(px(20.)).flex_shrink_0()
+                            .flex().items_center().justify_center().rounded(px(4.)).cursor_pointer()
+                            .text_size(px(14.)).text_color(rgb(pal.weak))
+                            .hover(move |s| s.bg(rgb(pal.hover)).text_color(rgb(pal.danger)))
+                            .tooltip(|_, cx| cx.new(|_| SideHint(crate::i18n::tr("取消贴图").to_string())).into())
+                            .on_click(cx.listener(move |s, _, _, cx| s.clear_model_map(kind, cx)))
+                            .child("×")
+                    ))));
         }
         // ---- 警告：进 DCC 之前先知道哪里不对 ----
         if !warnings.is_empty() {
@@ -3732,7 +4005,7 @@ impl Root {
                                         } else {
                                             m.hidden_materials.push(mat);
                                         }
-                                        m.invalidate(false);
+                                        m.invalidate();
                                     }
                                     cx.notify();
                                 }))
@@ -3773,6 +4046,16 @@ impl Root {
             Ok(true)=>format!("已替换{}",kind.label()),
             Ok(false)=>"当前没有可替换贴图的模型".into(),
             Err(error)=>format!("贴图读取失败：{error}"),
+        };
+        cx.notify();
+    }
+    fn clear_model_map(&mut self, kind: serpent_model::pbr::TextureKind, cx: &mut Context<Self>) {
+        let result = self.viewer.media.clear_pbr_texture(kind);
+        self.status_bad = !matches!(result, Ok(true));
+        self.status = match result {
+            Ok(true) => format!("已取消{}贴图", kind.label()),
+            Ok(false) => "当前没有可取消贴图的模型".into(),
+            Err(error) => format!("取消贴图失败：{error}"),
         };
         cx.notify();
     }
@@ -3859,12 +4142,12 @@ impl Root {
                 .on_mouse_move(cx.listener(|s,e:&MouseMoveEvent,_,cx| {
                     if let Some(m) = &mut s.viewer.media.model {
                         if e.dragging() { m.adjust_slider(e.position.x); }
-                        else { m.slider = None; m.invalidate(false); }
+                        else { m.slider = None; m.invalidate(); }
                     }
                     cx.stop_propagation(); cx.notify();
                 }))
                 .on_mouse_up(MouseButton::Left,cx.listener(|s,_,_,cx| {
-                    if let Some(m) = &mut s.viewer.media.model { m.slider = None; m.invalidate(false); }
+                    if let Some(m) = &mut s.viewer.media.model { m.slider = None; m.invalidate(); }
                     cx.stop_propagation(); cx.notify();
                 })));
         }
@@ -4023,7 +4306,7 @@ impl Root {
                             0 => m.nav_tool = ModelNavTool::Orbit,
                             1 => m.nav_tool = ModelNavTool::Pan,
                             2 => m.nav_tool = ModelNavTool::Zoom,
-                            3 => { m.ground = !m.ground; m.invalidate(false); }
+                            3 => { m.ground = !m.ground; m.invalidate(); }
                             _ => s.viewer.media.reset_view(),
                         }
                     }
@@ -4096,7 +4379,7 @@ impl Root {
                             if e.modifiers.shift { m.camera.pan_pixels(dx, dy, height); }
                             else if e.modifiers.control { m.camera.zoom((dy * 0.01).exp()); }
                             else { m.camera.orbit(dx * 0.007, dy * 0.007); }
-                            m.invalidate(!e.modifiers.control);
+                            m.invalidate();
                             cx.stop_propagation();
                             cx.notify();
                         }
@@ -4121,7 +4404,7 @@ impl Root {
                         } else {
                             model.camera.orbit(dx * 0.007, dy * 0.007);
                         }
-                        model.invalidate(model.nav_tool != ModelNavTool::Zoom);
+                        model.invalidate();
                     } else {
                         s.viewer.media.pan.0 += dx;
                         s.viewer.media.pan.1 += dy;
@@ -4139,7 +4422,6 @@ impl Root {
                 }
                 s.viewer.media.drag = None;
                 s.viewer.media.finish_scrub();
-                // 模型停稳后由 tick 的 settled 分支自动补高清，这里不动 fast。
                 cx.notify();
             }))
             .on_scroll_wheel(cx.listener(|s, e: &ScrollWheelEvent, _, cx| {
@@ -4287,14 +4569,32 @@ impl Root {
                         }
                     },
                 ).absolute().inset_0());
-                let crop_width = ((rect[2] - rect[0]).abs() * dw as f32).round() as u32;
-                let crop_height = ((rect[3] - rect[1]).abs() * dh as f32).round() as u32;
-                viewport = viewport.child(
-                    div().absolute().top(px(10.)).left_0().right_0().flex().justify_center()
-                        .child(div().px(px(8.)).py(px(4.)).rounded(px(5.)).bg(rgba(0x101216cc))
-                            .text_size(px(11.)).text_color(rgb(0xf2f4f6))
-                            .child(format!("{crop_width} × {crop_height} px · Shift 锁定比例 · 拖动框移动"))),
-                );
+                let w=((rect[2]*dw as f32).round()-(rect[0]*dw as f32).round()).abs() as u32;
+                let h=((rect[3]*dh as f32).round()-(rect[1]*dh as f32).round()).abs() as u32;
+                let mut size_bar=div().px(px(8.)).py(px(4.)).rounded(px(8.)).bg(rgba(0x101216ed))
+                    .flex().items_center().gap(px(6.)).occlude().text_size(px(11.)).text_color(rgb(0xf2f4f6))
+                    .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation());
+                if let Some(fields)=&self.viewer.media.dimensions_edit {
+                    let valid=fields.values(cx).is_some_and(|(x,y)|x<=dw && y<=dh);
+                    size_bar=size_bar.child(fields.row())
+                        .child(self.button("apply-crop-size",if valid {"应用".into()} else {format!("上限 {dw}×{dh}")})
+                        .on_click(cx.listener(|s,_,win,cx|{
+                            if s.viewer.media.apply_dimensions(cx){win.focus(&s.focus);}
+                            cx.notify();
+                        })))
+                        .child(self.button("close-crop-size","取消").on_click(cx.listener(|s,_,win,cx|{
+                            s.viewer.media.close_dimensions();win.focus(&s.focus);cx.notify();
+                        })));
+                }else{
+                    size_bar=size_bar.child(self.button("edit-crop-size",format!("{w} × {h} px  ·  设置尺寸"))
+                        .on_click(cx.listener(move|s,_,win,cx|{
+                            let fields=crate::SizeFields::new(w,h,s.store.settings.dark,cx);
+                            fields.inputs[0].update(cx,|i,cx|{win.focus(&i.focus);i.select_all(cx);});
+                            s.viewer.media.dimensions_edit=Some(fields);
+                            cx.notify();
+                        }))).child("Shift 锁定比例");
+                }
+                viewport=viewport.child(div().absolute().top(px(10.)).left_0().right_0().flex().justify_center().child(size_bar));
             }
         } else if self.viewer.media.player.as_ref().is_some_and(|p| !p.has_video) {
             // 音频：可视化画面铺满视口，右上角一排样式切换钮。
@@ -4663,9 +4963,10 @@ impl Root {
                             if let Some((a,b))=range {
                                 let x=track.left()+track.size.width*a as f32;
                                 let y=track.left()+track.size.width*b as f32;
-                                window.paint_quad(fill(Bounds::new(point(x,track.top()-px(2.)),size(y-x,px(8.))),rgba(0x459df675)));
+                                // 范围与端点用绿色，和蓝色播放进度条（0x4a9eff）区分开。
+                                window.paint_quad(fill(Bounds::new(point(x,track.top()-px(2.)),size(y-x,px(8.))),rgba(0x22c55e80)));
                                 for at in [x,y] {
-                                    window.paint_quad(fill(Bounds::new(point(at-px(2.),bounds.top()+px(1.)),size(px(4.),px(16.))),rgb(0x4296ee)));
+                                    window.paint_quad(fill(Bounds::new(point(at-px(2.),bounds.top()+px(1.)),size(px(4.),px(16.))),rgb(0x22c55e)));
                                 }
                                 let cursor=track.left()+track.size.width*ratio;
                                 window.paint_quad(fill(Bounds::new(point(cursor-px(1.),bounds.top()+px(3.)),size(px(2.),px(12.))),rgb(INK)));
@@ -4866,6 +5167,7 @@ impl Root {
         }
     }
     pub(crate) fn media_key(&mut self, key: &str, modifiers: Modifiers, cx: &mut Context<Self>) -> bool {
+        if self.viewer.media.pdf.as_mut().is_some_and(|p|p.key(key,self.viewer.preview)) {cx.notify();return true;}
         if !self.viewer.preview { return false; }
         // 裁切模式收窄键盘：Esc 只退裁切，回车确认。
         if self.viewer.media.crop.is_some() {
@@ -4908,15 +5210,15 @@ impl Root {
                     "n" => { model.hide_panel = !model.hide_panel; cx.notify(); return true; }
                     "home" => { self.viewer.media.reset_view(); cx.notify(); return true; }
                     "w" => { model.toggle_wireframe(); cx.notify(); return true; }
-                    "b" => { model.show_bones = !model.show_bones; model.invalidate(false); cx.notify(); return true; }
+                    "b" => { model.show_bones = !model.show_bones; model.invalidate(); cx.notify(); return true; }
                     "f" | "." | "decimal" if model.selected.is_some() => {
                         let point = model.selected.as_ref().unwrap().point;
                         model.camera.target = point;
                         model.camera.distance = (model.mesh.bounds().radius().max(1e-3) * 0.9).max(1e-2);
-                        model.invalidate(false); cx.notify(); return true;
+                        model.invalidate(); cx.notify(); return true;
                     }
                     "escape" if model.selected.is_some() => {
-                        model.selected = None; model.invalidate(false); cx.notify(); return true;
+                        model.selected = None; model.invalidate(); cx.notify(); return true;
                     }
                     _ => {}
                 }
@@ -4931,7 +5233,6 @@ impl Root {
                 "space" => {
                     if let Some(m) = &mut self.viewer.media.model {
                         m.clip_playing = !m.clip_playing;
-                        m.last_change = Some(Instant::now());
                     }
                     cx.notify();
                     return true;
@@ -5124,13 +5425,45 @@ mod tests {
     }
     #[core::prelude::v1::test]
     fn model_render_follows_viewport_aspect() {
-        for (w,h) in [(625.,785.),(1280.,720.),(230.,420.)] {
-            for fast in [true,false] {
-                let (x,y)=super::model_render_size((w,h),fast);
-                assert!((x as f32/y as f32-w/h).abs()<0.007);
-                assert!(x.max(y)<=if fast {550} else {1280});
-            }
+        for (area, expected) in [
+            ((625., 785.), (625, 785)),
+            ((230., 420.), (230, 420)),
+            ((1920., 1080.), (1280, 720)),
+            ((1080., 1920.), (720, 1280)),
+            ((2560., 1440.), (1280, 720)),
+        ] {
+            assert_eq!(model_render_size(area), expected);
         }
+    }
+
+    #[core::prelude::v1::test]
+    fn model_navigation_keeps_resolution_and_reuses_pose() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../serpent-model/tests/fixtures/Wave.glb");
+        let (mut model, _) = ModelView::from_mesh(serpent_model::load(&path).unwrap(), &path);
+        model.viewport_size = model_render_size((1920., 1080.));
+        model.invalidate_pose();
+        let pose = model.posed.clone().unwrap();
+        assert_eq!(model.begin_frame(), Some((1280, 720)));
+        let (_tx, rx) = mpsc::channel();
+        model.rx = Some(rx);
+        model.camera.orbit(0.1, 0.2);
+        model.invalidate();
+        assert_eq!(model.begin_frame(), None);
+        model.camera.pan_pixels(15., 20., 1080.);
+        model.invalidate();
+        model.rx = None;
+        assert_eq!(model.begin_frame(), Some((1280, 720)));
+        model.camera.zoom(1.2);
+        model.invalidate();
+        assert_eq!(model.begin_frame(), Some((1280, 720)));
+        model.set_axis_view(0., 0.);
+        assert_eq!(model.begin_frame(), Some((1280, 720)));
+        assert_eq!(model.begin_frame(), None);
+        assert!(Arc::ptr_eq(&pose, model.posed.as_ref().unwrap()));
+        model.step_frame(1);
+        assert!(!Arc::ptr_eq(&pose, model.posed.as_ref().unwrap()));
+        assert_eq!(model.begin_frame(), Some((1280, 720)));
     }
 
     #[core::prelude::v1::test]
@@ -5169,6 +5502,68 @@ mod tests {
         let rect = viewer.crop.unwrap().rect;
         assert!(rect[0] < rect[2] && rect[1] < rect[3]);
         assert!(rect[2] - rect[0] >= edit::CROP_MIN);
+    }
+
+    fn simple_textured_model() -> serpent_model::Mesh {
+        let mut mesh = serpent_model::Mesh::default();
+        mesh.positions = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+        mesh.normals = vec![[0., 0., 1.]; 3];
+        mesh.uvs = vec![[0., 0.], [1., 0.], [0., 1.]];
+        mesh.triangles = vec![[0, 1, 2]];
+        mesh.tri_material = vec![0];
+        let texture = serpent_model::Texture { width: 1, height: 1, pixels: vec![10, 20, 30, 255] };
+        mesh.materials.push(serpent_model::Material {
+            texture: Some(texture.clone()), roughness_texture: Some(texture), ..Default::default()
+        });
+        mesh.analyze();
+        mesh
+    }
+
+    #[core::prelude::v1::test]
+    fn scalar_map_channel_mix_covers_all_choices() {
+        let mut texture = serpent_model::Texture { width: 1, height: 1, pixels: vec![10, 20, 30, 40] };
+        super::apply_map_channel(&mut texture, 0);
+        assert_eq!(texture.pixels, vec![10, 20, 30, 40]);
+        for (channel, expected) in [(1u8, 20u8), (2, 30), (3, 40), (4, 20)] {
+            let mut texture = serpent_model::Texture { width: 1, height: 1, pixels: vec![10, 20, 30, 40] };
+            super::apply_map_channel(&mut texture, channel);
+            assert_eq!(&texture.pixels[..3], &[expected, expected, expected]);
+            assert_eq!(texture.pixels[3], 255);
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn clearing_one_model_map_keeps_the_other_textures() {
+        let dir = tempfile::tempdir().unwrap();
+        let (model, _) = ModelView::from_mesh(simple_textured_model(), &dir.path().join("unit-test.glb"));
+        let mut viewer = Viewer::default();
+        viewer.model = Some(model);
+        assert!(viewer.clear_pbr_texture(serpent_model::pbr::TextureKind::Albedo).unwrap());
+        let model = viewer.model.as_ref().unwrap();
+        assert!(model.mesh.materials.iter().all(|m| m.texture.is_none()));
+        assert!(model.mesh.materials.iter().all(|m| m.roughness_texture.is_some()));
+        assert!(model.map_thumbs[0].is_none());
+        assert!(model.map_thumbs[2].is_some());
+        assert!(model.mesh.texture_slots.iter().all(|slot| slot.channel != "Base Color"));
+    }
+
+    #[core::prelude::v1::test]
+    fn cycling_model_channel_reloads_from_the_same_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("channel.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255])).save(&path).unwrap();
+        let (mut model, _) = ModelView::from_mesh(simple_textured_model(), &dir.path().join("unit-test.glb"));
+        model.textures.set(serpent_model::pbr::TextureKind::Roughness, path.clone());
+        let mut viewer = Viewer::default();
+        viewer.model = Some(model);
+        let kind = serpent_model::pbr::TextureKind::Roughness;
+        for (channel, expected) in [(1u8, 20u8), (2, 30), (3, 255), (4, 20)] {
+            assert!(viewer.cycle_model_channel(kind).unwrap());
+            let model = viewer.model.as_ref().unwrap();
+            assert_eq!(model.map_channel[kind.index()], channel);
+            let tex = model.mesh.materials[0].roughness_texture.as_ref().unwrap();
+            assert_eq!(&tex.pixels[..3], &[expected, expected, expected], "channel {channel}");
+        }
     }
 }
 
@@ -5263,4 +5658,42 @@ fn skeletal_preview() {
     assert!(model.clip_time.min((3. - model.clip_time).abs()) < 0.0001);
     model.advance_clip(dt);
     assert!((model.clip_time - dt.as_secs_f32()).abs() < 0.0001);
+}
+
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn initial_shading_uses_bound_maps_with_uvs() {
+    use serpent_model::{DisplayMode, Mesh, Material, Texture};
+    let mut mesh=Mesh::default();
+    mesh.positions=vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.]];
+    mesh.triangles=vec![[0,1,2]];
+    mesh.uvs=vec![[0.,0.],[1.,0.],[0.,1.]];
+    let path=Path::new("nonexistent-test-folder/mesh.obj");
+    assert_eq!(ModelView::from_mesh(mesh.clone(),path).0.mode, DisplayMode::Shaded);
+    mesh.materials.push(Material {texture:Some(Texture {width:1,height:1,pixels:vec![255;4]}),..Default::default()});
+    mesh.tri_material=vec![0];
+    assert_eq!(ModelView::from_mesh(mesh.clone(),path).0.mode, DisplayMode::Pbr);
+    mesh.uvs.clear();
+    assert_eq!(ModelView::from_mesh(mesh,path).0.mode, DisplayMode::Shaded);
+}
+
+// 按原图像素对齐两条边，靠近边缘时整体移回图内。
+fn pixel_crop(rect:[f32;4],(dw,dh):(u32,u32),(w,h):(u32,u32))->[f32;4] {
+    let axis=|a:f32,b:f32,n:u32,len:u32|{
+        let start=(((a+b)*n as f32-len as f32)*0.5).round().clamp(0.,(n-len) as f32);
+        (start/n as f32,(start+len as f32)/n as f32)
+    };
+    let (x,r)=axis(rect[0],rect[2],dw,w);
+    let (y,b)=axis(rect[1],rect[3],dh,h);
+    [x,y,r,b]
+}
+
+#[cfg(test)]
+#[core::prelude::v1::test]
+fn crop_exact_pixels_on_edges(){
+    let image=RgbaImage::new(701,509);
+    for size in [(1,1),(701,509),(317,295)] {
+        let rect=pixel_crop([0.91,0.01,1.,0.05],image.dimensions(),size);
+        assert_eq!(edit::crop(&image,rect).unwrap().dimensions(),size);
+    }
 }

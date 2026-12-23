@@ -38,9 +38,186 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// 下载完成 / 失败后发给界面线程的事件。
 #[derive(Debug, Clone)]
 pub enum Event {
+    Progress(u64, Transfer),
+    Finished(u64),
     Saved { path: PathBuf, kind: String, bytes: u64, dedup: bool },
     Failed { name: String, error: String },
 }
+
+// 传递帖子编号而非任意命令行或用户登录凭据。下载仍走 Cubby 的临时文件与去重流程。
+#[derive(Clone, Debug)]
+pub struct Transfer {
+    pub control: std::sync::Arc<crate::control::Control>,
+    pub name: String,
+    pub received: u64,
+    pub total: Option<u64>,
+}
+
+impl Transfer {
+    pub fn ratio(&self) -> Option<f32> {
+        self.total.filter(|n| *n > 0).map(|n| (self.received as f32 / n as f32).min(1.0))
+    }
+
+    pub fn label(&self) -> String {
+        match self.ratio() {
+            Some(r) => format!("{:.0}%", r * 100.0),
+            None if self.received > 0 => human_size(self.received),
+            None => "…".into(),
+        }
+    }
+}
+
+struct Report<'a> {
+    control: std::sync::Arc<crate::control::Control>,
+    tx: &'a Sender<Event>,
+    id: u64,
+    name: String,
+    last: Option<std::time::Instant>,
+}
+
+impl<'a> Report<'a> {
+    fn new(tx: &'a Sender<Event>, name: String) -> Self {
+        let mut task = Self { control:Default::default(), tx, id: TEMP_SEQ.fetch_add(1, Ordering::Relaxed), name, last: None };
+        task.update(0, None);
+        task
+    }
+    fn update(&mut self, received: u64, total: Option<u64>) {
+        if received != 0 && total != Some(received)
+            && self.last.is_some_and(|at| at.elapsed() < Duration::from_millis(100)) { return; }
+        self.last = Some(std::time::Instant::now());
+        let _ = self.tx.send(Event::Progress(self.id, Transfer { control:self.control.clone(), name: self.name.clone(), received, total }));
+    }
+}
+
+impl Drop for Report<'_> {
+    fn drop(&mut self) { let _ = self.tx.send(Event::Finished(self.id)); }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct XVideo {
+    status: String,
+    index: u8,
+}
+
+impl XVideo {
+    fn url(&self) -> Option<String> {
+        if !(1..=4).contains(&self.index) || self.status.starts_with('0')
+            || !self.status.bytes().all(|c| c.is_ascii_digit()) || self.status.parse::<u64>().is_err() {
+            return None;
+        }
+        Some(format!("https://x.com/i/status/{}/video/{}", self.status, self.index))
+    }
+}
+
+fn yt_dlp_path() -> Option<PathBuf> {
+    let app = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_owned));
+    let local = std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Cubby"));
+    let venv = local.as_ref().map(|dir| dir.join("tools/yt-dlp-env/Scripts/yt-dlp.exe"));
+    [local, app].into_iter().flatten().map(|d| d.join("tools").join("yt-dlp.exe"))
+        .chain(venv).find(|p| p.is_absolute() && p.is_file())
+}
+
+fn x_media_url(value: &str) -> bool {
+    value.starts_with("https://video.twimg.com/") && !value.contains(['\r', '\n', '\\', ' '])
+        && value.split('?').next().is_some_and(|path| path.ends_with(".mp4"))
+}
+
+fn resolve_x(tool: &Path, url: &str, control:&std::sync::Arc<crate::control::Control>) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    let mut command = Command::new(tool);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command.args([
+        "--ignore-config", "--no-plugin-dirs", "--no-playlist", "--no-cache-dir",
+        "--socket-timeout", "15", "--extractor-retries", "1", "--retries", "1",
+        "--no-warnings", "--get-url", "-f", "best[ext=mp4][protocol=https]", "--", url,
+    ]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|e| format!("无法启动 yt-dlp：{e}"))?;
+    #[cfg(windows)]
+    let _monitor=crate::control::monitor(&child,control);
+    let mut start = std::time::Instant::now();
+    let status = loop {
+        let since=std::time::Instant::now();
+        if !control.wait() {
+            let _=child.kill();
+            let _=child.wait();
+            return Err("已取消下载".into());
+        }
+        start+=since.elapsed();
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < Duration::from_secs(70) => std::thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("解析 X 视频超时，请检查网络".into());
+            }
+        }
+    };
+    let mut out = String::new();
+    if let Some(pipe) = child.stdout.take() {
+        pipe.take(16384).read_to_string(&mut out).map_err(|e| e.to_string())?;
+    }
+    let direct = out.trim();
+    if status.success() && x_media_url(direct) {
+        Ok(direct.to_owned())
+    } else {
+        Err("未找到公开 MP4，请检查帖子是否需要登录、网络连接或更新 yt-dlp".into())
+    }
+}
+
+// 在响应插件前登记任务，下载不受浏览器弹窗和服务工作线程生命周期影响。
+fn queue_x(body: &[u8], folder: &Path, tx: &Sender<Event>) -> (u16, String) {
+    static ACTIVE: std::sync::Mutex<Vec<(String, u8)>> = std::sync::Mutex::new(Vec::new());
+    let Some((post, url)) = serde_json::from_slice::<XVideo>(body).ok()
+        .and_then(|p| p.url().map(|u| (p, u))) else {
+        return (400, json!({"ok":false,"error":"缺少有效的 X 帖子编号或视频序号"}).to_string());
+    };
+    let Some(tool) = yt_dlp_path() else {
+        return (400, json!({"ok":false,"error":"未找到 yt-dlp，请将官方 yt-dlp.exe 放到 Cubby 程序旁的 tools 文件夹"}).to_string());
+    };
+    let name = format!("X_{}_{}.mp4", post.status, post.index);
+    let key = (post.status, post.index);
+    {
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains(&key) {
+            return (200, json!({"ok":true,"queued":true,"name":name,"note":"已在 Cubby 任务进度中"}).to_string());
+        }
+        if active.len() >= 6 {
+            return (400, json!({"ok":false,"error":"已有 6 个 X 视频正在下载，请稍后再试"}).to_string());
+        }
+        active.push(key.clone());
+    }
+    struct Slot((String, u8));
+    impl Drop for Slot {
+        fn drop(&mut self) { ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|k| k != &self.0); }
+    }
+    let slot = Slot(key);
+    let dest = folder.to_owned();
+    let label = name.clone();
+    let sender = tx.clone();
+    let task = std::thread::Builder::new().name("cubby-x-video".into()).spawn(move || {
+        let _slot = slot;
+        let mut report = Report::new(&sender, format!("解析 {label}"));
+        let result = resolve_x(&tool, &url,&report.control).and_then(|source| {
+            report.name = label.clone();
+            report.update(0, None);
+            let req = AddRequest { url: source, kind: "video".into(), name: label.clone(),
+                referer: "https://x.com/".into(), ..Default::default() };
+            receive_file(&req, &dest, &sender, Some(&mut report))
+        });
+        if let Err(error) = result { let _ = sender.send(Event::Failed { name: label, error }); }
+    });
+    match task {
+        Ok(_) => (200, json!({"ok":true,"queued":true,"name":name,"note":"已提交到 Cubby 任务进度"}).to_string()),
+        Err(e) => error_response(tx, &name, e.to_string()),
+    }
+}
+
 
 /// 下载保存在当前资源管理配置根目录中，独立配置互不混用。
 pub fn default_download_dir() -> PathBuf {
@@ -154,6 +331,10 @@ fn handle_connection(mut stream: TcpStream, folder: &Path, tx: &Sender<Event>, p
             return respond(&mut stream, 403, &json!({"ok": false, "error": "只接受浏览器扩展的请求"}).to_string());
         }
     }
+    if method == "POST" && path == "/api/item/addFromX"
+        && !headers.get("origin").is_some_and(|v| v.starts_with("chrome-extension://") || v.starts_with("moz-extension://") || v.starts_with("edge-extension://")) {
+        return respond(&mut stream, 403, &json!({"ok":false,"error":"X 视频仅接受扩展请求"}).to_string());
+    }
     if method == "OPTIONS" {
         return respond_empty(&mut stream, 204);
     }
@@ -233,6 +414,7 @@ fn route(method: &str, path: &str, body: &[u8], folder: &Path, tx: &Sender<Event
             (200, payload.to_string())
         }
         ("GET", "/api/folder") => (200, json!({"ok": true, "folder": plain_path(folder)}).to_string()),
+        ("POST", "/api/item/addFromX") => queue_x(body, folder, tx),
         ("POST", "/api/item/addFromURL") => match parse_request(body) {
             Ok(req) => handle_add_url(req, folder, tx),
             Err(error) => (400, json!({"ok": false, "error": error}).to_string()),
@@ -398,8 +580,19 @@ fn add_from_url(req: &AddRequest, folder: &Path, tx: &Sender<Event>) -> Result<S
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("只支持 http / https / data 链接".into());
     }
+    let mut report = Some(Report::new(tx, req.display_name()));
+    receive_file(req, folder, tx, report.as_mut())
+}
+
+fn receive_file(req: &AddRequest, folder: &Path, tx: &Sender<Event>, report: Option<&mut Report<'_>>) -> Result<Saved, String> {
+    let url = req.url.trim();
     fs::create_dir_all(folder).map_err(|error| format!("无法创建下载文件夹：{error}"))?;
-    let downloaded = download_url(req, folder)?;
+    let downloaded = download_url(req, folder, report)?;
+    if req.kind == "video" && (downloaded.mime.contains("mpegurl") || downloaded.mime.contains("dash+xml")
+        || downloaded.mime.contains("json") || downloaded.mime.starts_with("text/")) {
+        let _ = fs::remove_file(&downloaded.temp);
+        return Err("服务器未返回视频文件，请尝试录片段或存帧".into());
+    }
     if is_html_mime(&downloaded.mime) {
         let _ = fs::remove_file(&downloaded.temp);
         return Err("链接指向的是网页（HTML），不是图片、SVG、音频或视频文件".into());
@@ -935,7 +1128,87 @@ struct Downloaded {
 }
 
 #[cfg(windows)]
-fn download_url(req: &AddRequest, folder: &Path) -> Result<Downloaded, String> {
+fn download_url(req: &AddRequest, folder: &Path, mut report: Option<&mut Report<'_>>) -> Result<Downloaded, String> {
+    let mut partial = PartialFile::open(req, folder)?;
+    let mut ranged = false;
+    let mut retries = 0;
+    loop {
+        if report.as_ref().is_some_and(|t| !t.control.wait()) {
+            partial.clear();
+            return Err("已取消下载".into());
+        }
+        let result=download_http(req, folder, report.as_deref_mut(), ranged, &partial);
+        if report.as_ref().is_some_and(|t| t.control.cancelled()) {
+            if let Ok(file)=result { let _=fs::remove_file(file.temp); }
+            partial.clear();
+            return Err("已取消下载".into());
+        }
+        match result {
+            Err(ref err) if req.kind=="video" && err=="服务器返回 HTTP 403" && !ranged
+                && !req.headers.keys().any(|k|k.eq_ignore_ascii_case("range")) => ranged=true,
+            Err(ref err) if err=="断点已失效" && retries==0 => {
+                partial.clear();
+                retries+=1;
+            }
+            Err(ref err) if partial.resume().is_some() &&
+                ["下载中断","发送请求失败","等待响应失败","无法连接","服务器返回 HTTP 5"].iter().any(|m|err.starts_with(m)) => {
+                if retries<2 {
+                    retries+=1;
+                    std::thread::sleep(Duration::from_millis(300*retries));
+                } else if let Some(task)=report.as_deref_mut() {
+                    // The UI owns the resume decision after transient retries. Only
+                    // keep the original request in memory, never cache cookies on disk.
+                    task.control.pause();
+                    let label=task.name.clone();
+                    task.name=format!("中断 · {label}");
+                    task.last=None;
+                    if task.tx.send(Event::Progress(task.id,Transfer {
+                        name: task.name.clone(),control:task.control.clone(),
+                        received:partial.resume().map_or(0,|v|v.0),total:None
+                    })).is_err() {return result;}
+                    task.control.wait();
+                    task.name=label;
+                    retries=0;
+                } else { return result; }
+            }
+            _ => return result,
+        }
+    }
+}
+
+// Never persist URLs, headers or login data. Only resume a representation with
+// a strong ETag or Last-Modified, and only append after validating Content-Range.
+#[cfg(windows)]
+struct PartialFile {
+    path:PathBuf,
+    meta:PathBuf,
+    _lock:fs::File,
+}
+#[cfg(windows)]
+impl PartialFile {
+    fn open(req:&AddRequest,folder:&Path)->Result<Self,String>{
+        use std::os::windows::fs::OpenOptionsExt;
+        let key=blake3::hash(req.url.as_bytes()).to_hex();
+        let path=folder.join(format!(".cubby-tmp-{key}.part"));
+        let lock=fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .share_mode(0).custom_flags(0x04000000).open(path.with_extension("lock"))
+            .map_err(|_|"同一资源正在下载或目录不可写")?;
+        Ok(Self{meta:path.with_extension("resume"),path,_lock:lock})
+    }
+    fn clear(&mut self){
+        let _=fs::remove_file(&self.path);
+        let _=fs::remove_file(&self.meta);
+    }
+    fn resume(&self)->Option<(u64,String)> {
+        let n=fs::symlink_metadata(&self.path).ok().filter(|m|m.is_file())?.len();
+        if !fs::symlink_metadata(&self.meta).ok().is_some_and(|m|m.is_file() && m.len()<1024){return None;}
+        let tag=fs::read_to_string(&self.meta).ok()?;
+        (n>0 && !tag.is_empty() && tag.len()<1024 && !tag.chars().any(char::is_control)).then_some((n,tag))
+    }
+}
+
+#[cfg(windows)]
+fn download_http(req: &AddRequest, folder: &Path, mut report: Option<&mut Report<'_>>, range: bool, partial:&PartialFile) -> Result<Downloaded, String> {
     use windows::core::PCWSTR;
     use windows::Win32::Networking::WinHttp::*;
 
@@ -1009,6 +1282,10 @@ fn download_url(req: &AddRequest, folder: &Path) -> Result<Downloaded, String> {
 
     let mut headers = String::new();
     headers.push_str("Accept: */*\r\n");
+    let resume=partial.resume().filter(|_|!req.headers.keys().any(|k|k.eq_ignore_ascii_case("range")));
+    if let Some((n,tag))=&resume {
+        headers.push_str(&format!("Range: bytes={n}-\r\nIf-Range: {tag}\r\n"));
+    } else if range { headers.push_str("Range: bytes=0-\r\n"); }
     let user_agent = if req.user_agent.trim().is_empty() {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
     } else {
@@ -1060,6 +1337,7 @@ fn download_url(req: &AddRequest, folder: &Path) -> Result<Downloaded, String> {
         )
         .map_err(|error| format!("读取响应状态失败：{error}"))?;
     }
+    if status==416 && resume.is_some(){ return Err("断点已失效".into()); }
     if !(200..300).contains(&status) {
         return Err(format!("服务器返回 HTTP {status}"));
     }
@@ -1072,6 +1350,10 @@ fn download_url(req: &AddRequest, folder: &Path) -> Result<Downloaded, String> {
     };
     let mut mime = String::new();
     let mut disposition = None;
+    let mut expected = None;
+    let mut full_range = None;
+    let offset=if status==206 { resume.as_ref().map_or(0,|r|r.0) } else {0};
+    let mut validator=String::new();
     if raw_len > 0 {
         let mut raw = vec![0u16; (raw_len as usize / 2) + 2];
         let mut raw_bytes = (raw.len() * 2) as u32;
@@ -1095,6 +1377,17 @@ fn download_url(req: &AddRequest, folder: &Path) -> Result<Downloaded, String> {
                     let key = key.trim().to_ascii_lowercase();
                     if key == "content-type" {
                         mime = value.trim().split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+                    } else if key == "content-length" {
+                        expected = value.trim().parse::<u64>().ok();
+                    } else if (key=="etag" && value.trim().starts_with('"')) || (key=="last-modified" && validator.is_empty()) {
+                        validator=value.trim().to_owned();
+                    } else if key == "content-range" {
+                        full_range = value.trim().to_ascii_lowercase().strip_prefix(&format!("bytes {offset}-"))
+                            .and_then(|v| v.split_once('/'))
+                            .and_then(|(last, total)| {
+                                let n = total.parse::<u64>().ok()?;
+                                (last.parse::<u64>().ok()?.checked_add(1)? == n).then_some(n)
+                            });
                     } else if key == "content-disposition" {
                         disposition = parse_content_disposition(value.trim());
                     }
@@ -1103,16 +1396,38 @@ fn download_url(req: &AddRequest, folder: &Path) -> Result<Downloaded, String> {
         }
     }
 
-    let temp = temp_path(folder);
-    let mut file = fs::File::create(&temp).map_err(|error| format!("无法创建临时文件：{error}"))?;
+    if status==206 {
+        if offset>0 && (full_range.is_none() || resume.as_ref().is_some_and(|r|r.1!=validator)) {
+            return Err("断点已失效".into());
+        }
+        let total=full_range.filter(|&t|t>offset).ok_or("服务器只返回部分视频，请刷新页面后重试")?;
+        if expected.is_some_and(|len|len!=total-offset){return Err("服务器返回的长度不一致".into());}
+        expected=Some(total);
+    }
+    if req.kind=="video" && (mime.starts_with("text/") || mime.contains("mpegurl")
+        || mime.contains("dash+xml") || mime.contains("json")) {
+        return Err("服务器未返回视频文件，请尝试录片段或存帧".into());
+    }
+    let temp=partial.path.clone();
+    if offset==0 {
+        let _=fs::remove_file(&temp);
+        let _=fs::remove_file(&partial.meta);
+    }
+    let mut file=fs::OpenOptions::new().write(true).append(offset>0).create_new(offset==0)
+        .open(&temp).map_err(|e|format!("无法打开下载临时文件：{e}"))?;
+    if offset==0 && !validator.is_empty() {
+        if let Ok(mut meta)=fs::File::create_new(&partial.meta){let _=meta.write_all(validator.as_bytes());}
+    }
     let mut buf = vec![0u8; 64 * 1024];
-    let mut total = 0u64;
+    let mut total=offset;
+    if let Some(task) = report.as_deref_mut() { task.update(offset, expected); }
     loop {
+        if report.as_ref().is_some_and(|t| !t.control.wait()) {return Err("已取消下载".into());}
         let mut available = 0u32;
         if let Err(error) = unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } {
             drop(file);
-            let _ = fs::remove_file(&temp);
-            return Err(format!("读取响应失败：{error}"));
+            if validator.is_empty(){let _=fs::remove_file(&temp);}
+            return Err(format!("下载中断：{error}"));
         }
         if available == 0 {
             break;
@@ -1123,29 +1438,39 @@ fn download_url(req: &AddRequest, folder: &Path) -> Result<Downloaded, String> {
             WinHttpReadData(request.0, buf.as_mut_ptr() as *mut core::ffi::c_void, want, &mut read)
         } {
             drop(file);
-            let _ = fs::remove_file(&temp);
+            if validator.is_empty(){let _=fs::remove_file(&temp);}
             return Err(format!("下载中断：{error}"));
         }
         if read == 0 {
             break;
         }
+        if report.as_ref().is_some_and(|t| !t.control.wait()) {return Err("已取消下载".into());}
         if let Err(error) = file.write_all(&buf[..read as usize]) {
             drop(file);
-            let _ = fs::remove_file(&temp);
+            if validator.is_empty(){let _=fs::remove_file(&temp);}
             return Err(format!("写入文件失败：{error}"));
         }
         total += read as u64;
+        if let Some(task) = report.as_deref_mut() { task.update(total, expected); }
     }
     drop(file);
+    if expected.is_some_and(|len| len != total) {
+        if validator.is_empty(){let _=fs::remove_file(&temp);}
+        return Err("下载中断，重新保存同一链接可尝试续传".into());
+    }
     if total == 0 {
-        let _ = fs::remove_file(&temp);
+        if validator.is_empty(){let _=fs::remove_file(&temp);}
         return Err("下载内容为空".into());
     }
+    let _=fs::remove_file(&partial.meta);
+    let completed=temp_path(folder);
+    fs::rename(&temp,&completed).map_err(|e|e.to_string())?;
+    let temp=completed;
     Ok(Downloaded { temp, mime, disposition })
 }
 
 #[cfg(not(windows))]
-fn download_url(_req: &AddRequest, _folder: &Path) -> Result<Downloaded, String> {
+fn download_url(_req: &AddRequest, _folder: &Path, _report: Option<&mut Report<'_>>) -> Result<Downloaded, String> {
     Err("当前平台不支持直接下载链接".into())
 }
 
@@ -1163,6 +1488,49 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn x_video_accepts_only_post_numbers_and_direct_media() {
+        let mut post = XVideo { status: "1600649710662213632".into(), index: 2 };
+        assert_eq!(post.url().unwrap(), "https://x.com/i/status/1600649710662213632/video/2");
+        post.index = 5;
+        assert!(post.url().is_none());
+        post.index = 1;
+        for value in ["", "0", "+42", "--url", "1/other", "https://example.org", "2\n"] {
+            post.status = value.into();
+            assert!(post.url().is_none());
+        }
+        assert!(x_media_url("https://video.twimg.com/path/data.mp4?tag=1"));
+        for source in ["https://video.twimg.com.example.com/a.mp4","https://video.twimg.com/playlist.m3u8","https://video.twimg.com/a.mp4\nhttps://example.org/a.mp4"] {
+            assert!(!x_media_url(source));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local yt-dlp and a public X sample"]
+    fn x_public_metadata_only() {
+        let tool = yt_dlp_path().expect("yt-dlp");
+        let post = XVideo { status: "1600649710662213632".into(), index: 2 };
+        let direct = resolve_x(&tool, &post.url().unwrap(),&Default::default()).expect("public MP4");
+        assert!(x_media_url(&direct));
+    }
+
+    #[test]
+    fn reports_are_scoped_and_unknown_size_is_not_fake_progress() {
+        let (tx, rx) = mpsc::channel();
+        let mut a = Report::new(&tx, "a".into());
+        let b = Report::new(&tx, "b".into());
+        let (first, second) = (a.id, b.id);
+        assert_ne!(first,second);
+        a.update(54, Some(54));
+        drop(b);
+        drop(a);
+        assert!(matches!(rx.recv().unwrap(),Event::Progress(id,p) if id==first && p.ratio().is_none()));
+        assert!(matches!(rx.recv().unwrap(),Event::Progress(id,_) if id==second));
+        assert!(matches!(rx.recv().unwrap(),Event::Progress(id,p) if id==first && p.label()=="100%"));
+        assert!(matches!(rx.recv().unwrap(),Event::Finished(id) if id==second));
+        assert!(matches!(rx.recv().unwrap(),Event::Finished(id) if id==first));
     }
 
     #[test]
@@ -1264,6 +1632,11 @@ mod tests {
         assert!(response.contains("403 Forbidden"), "{response}");
         assert!(!dir.join("icon_1.svg").exists());
 
+        let invalid = r#"{"status":"https://example.org","index":1}"#;
+        for (origin, status) in [("null", "403"), ("chrome-extension://abcdefghijklmnop", "400")] {
+            let req = format!("POST /api/item/addFromX HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {origin}\r\nContent-Length: {}\r\n\r\n{invalid}",invalid.len());
+            assert!(raw_http(port, &req).starts_with(&format!("HTTP/1.1 {status}")));
+        }
         // 3) ping
         let response = raw_http(port, &format!("GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
         assert!(response.contains("\"app\":\"cubby\""), "{response}");
@@ -1292,6 +1665,135 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[cfg(windows)]
+    #[test]
+    fn media_range_after_403_requires_complete_file() {
+        let dir = temp_dir("video-range");
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = server.local_addr().unwrap();
+        let fixture = std::thread::spawn(move || {
+            for pass in 0..4 {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut request = String::new();
+                let mut reader = std::io::BufReader::new(&stream);
+                while !request.ends_with("\r\n\r\n") {
+                    assert!(std::io::BufRead::read_line(&mut reader, &mut request).unwrap() > 0);
+                }
+                assert!(request.starts_with("GET /movie.mp4?key=a%2Fb&n=1 "));
+                assert_eq!(request.to_lowercase().contains("range: bytes=0-"), pass % 2 == 1);
+                if pass % 2 == 0 {
+                    stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                } else {
+                    let total = if pass == 1 { 12 } else { 42 };
+                    let response = format!("HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 0-11/{total}\r\nContent-Length: 12\r\nConnection: close\r\n\r\n\x00\x00\x00\x0cftypisom");
+                    stream.write_all(response.as_bytes()).unwrap();
+                }
+            }
+        });
+        let (tx, _) = mpsc::channel();
+        let req = AddRequest { url: format!("http://{addr}/movie.mp4?key=a%2Fb&n=1"), kind:"video".into(), ..Default::default() };
+        assert_eq!(add_from_url(&req, &dir, &tx).unwrap().bytes, 12);
+        assert!(add_from_url(&req, &dir, &tx).unwrap_err().contains("部分视频"));
+        fixture.join().unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(),1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn download_resumes_from_validated_offset(){
+        let folder=temp_dir("resume");
+        let server=TcpListener::bind("127.0.0.1:0").unwrap();
+        let url=format!("http://{}/resume",server.local_addr().unwrap());
+        let req=AddRequest{url,kind:"video".into(),name:"movie.mp4".into(),..Default::default()};
+        {
+            let item=PartialFile::open(&req,&folder).unwrap();
+            fs::write(&item.path,b"abcd").unwrap();
+            fs::write(&item.meta,b"\"v1\"").unwrap();
+            assert!(PartialFile::open(&req,&folder).is_err());
+        }
+        let fixture=std::thread::spawn(move||{
+            let(mut socket,_)=server.accept().unwrap();
+            let mut buf=[0;4096];
+            let n=socket.read(&mut buf).unwrap();
+            let headers=String::from_utf8_lossy(&buf[..n]).to_lowercase();
+            assert!(headers.contains("range: bytes=4-") && headers.contains("if-range: \"v1\""));
+            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\nConnection: close\r\n\r\nefgh").unwrap();
+        });
+        let saved=add_from_url(&req,&folder,&mpsc::channel().0).unwrap();
+        fixture.join().unwrap();
+        assert_eq!(fs::read(saved.path).unwrap(),b"abcdefgh");
+        assert_eq!(fs::read_dir(&folder).unwrap().count(),1);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_http_transfer_reconnects_and_replaces_stale_data() {
+        for changed in [false,true] {
+            let folder=temp_dir("disconnect");
+            let server=TcpListener::bind("127.0.0.1:0").unwrap();
+            let url=format!("http://{}/asset",server.local_addr().unwrap());
+            let req=AddRequest{url,kind:"video".into(),name:"movie.mp4".into(),..Default::default()};
+            let fixture=std::thread::spawn(move||{
+                for pass in 0..2 {
+                    let(mut socket,_)=server.accept().unwrap();
+                    let mut buf=[0;4096];
+                    let n=socket.read(&mut buf).unwrap();
+                    let headers=String::from_utf8_lossy(&buf[..n]).to_lowercase();
+                    if pass==0 {
+                        socket.write_all(b"HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nContent-Type: video/mp4\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcd").unwrap();
+                    } else {
+                        assert!(headers.contains("range: bytes=4-") && headers.contains("if-range: \"v1\""));
+                        let response=if changed {
+                            "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nContent-Type: video/mp4\r\nContent-Length: 8\r\nConnection: close\r\n\r\nreplaced"
+                        } else {
+                            "HTTP/1.1 206 Partial Content\r\nETag: \"v1\"\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\nConnection: close\r\n\r\nefgh"
+                        };
+                        socket.write_all(response.as_bytes()).unwrap();
+                    }
+                }
+            });
+            let file=add_from_url(&req,&folder,&mpsc::channel().0).unwrap();
+            fixture.join().unwrap();
+            assert_eq!(fs::read(file.path).unwrap(),if changed {b"replaced"}else{b"abcdefgh"});
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pause_then_resume_or_cancel_http() {
+        for cancel in [false,true] {
+            let folder=temp_dir("pause");
+            let server=TcpListener::bind("127.0.0.1:0").unwrap();
+            let req=AddRequest{url:format!("http://{}/demo",server.local_addr().unwrap()),
+                kind:"video".into(),name:"test.mp4".into(),..Default::default()};
+            let (tx,rx)=mpsc::channel();
+            let target=folder.clone();
+            let job=std::thread::spawn(move||add_from_url(&req,&target,&tx));
+            let (mut socket,_)=server.accept().unwrap();
+            let mut buf=[0;4096];
+            socket.read(&mut buf).unwrap();
+            let Event::Progress(_,p)=rx.recv_timeout(Duration::from_secs(2)).unwrap() else {panic!()};
+            p.control.pause();
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcdefgh").unwrap();
+            drop(socket);
+            std::thread::sleep(Duration::from_millis(130));
+            assert!(!job.is_finished());
+            if cancel {
+                p.control.cancel();
+                assert!(job.join().unwrap().unwrap_err().contains("已取消"));
+                assert_eq!(fs::read_dir(&folder).unwrap().count(),0);
+            } else {
+                p.control.toggle();
+                let saved=job.join().unwrap().unwrap();
+                assert_eq!(fs::read(saved.path).unwrap(),b"abcdefgh");
+            }
+            fs::remove_dir_all(folder).unwrap();
+        }
+    }
+
     #[test]
     fn downloads_from_local_http_server_with_content_type_and_dedup() {
         let dir = temp_dir("download");
@@ -1303,9 +1805,11 @@ mod tests {
                 let Ok(mut stream) = incoming else { break };
                 let mut buf = [0u8; 4096];
                 let _ = stream.read(&mut buf);
-                let body: &[u8] = b"\x89PNG\r\n\x1a\nhello";
+                let video = buf.starts_with(b"GET /video ");
+                let body: &[u8] = if video { b"\x00\x00\x00\x14ftypisom" } else { b"\x89PNG\r\n\x1a\nhello" };
+                let mime = if video { "video/mp4" } else { "image/png" };
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Disposition: attachment; filename=\"remote.png\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Disposition: attachment; filename=\"remote.png\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
@@ -1326,10 +1830,15 @@ mod tests {
         assert_eq!(second.name, "remote.png");
         assert!(second.dedup);
         let mut count = 0;
-        while rx.try_recv().is_ok() {
+        while let Ok(event)=rx.try_recv() { if !matches!(event,Event::Saved{..}) {continue;}
             count += 1;
         }
         assert_eq!(count, 2);
+        let video = AddRequest { url: format!("http://127.0.0.1:{http_port}/video"), kind: "video".into(), name:"local.mp4".into(), ..req };
+        add_from_url(&video, &dir, &tx).unwrap();
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(events.iter().any(|e| matches!(e, Event::Progress(_,p) if p.ratio()==Some(1.0))));
+        assert!(matches!(events.last(), Some(Event::Finished(_))));
         let _ = fs::remove_dir_all(dir);
     }
 }
