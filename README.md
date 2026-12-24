@@ -6,7 +6,7 @@
 
 可直接在 GitHub Releases 下载 Windows 安装包，无需自行编译环境：
 
-- [下载最新版 Cubby 安装包](https://github.com/WangJiaHao19970508/Cubby/releases/latest)（适用于 Windows 10 / 11 64 位；Releases 里的安装包可能落后于源码，当前源码版本为 `0.1.355`）
+- [下载最新版 Cubby 安装包](https://github.com/WangJiaHao19970508/Cubby/releases/latest)（当前版本 `Cubby-0.1.355-Setup.exe`，适用于 Windows 10 / 11 64 位）
 - 安装包已内置主程序、FFmpeg / FFprobe 与浏览器扩展，双击安装即可使用。
 
 ## 从源码运行
