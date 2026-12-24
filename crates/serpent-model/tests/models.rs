@@ -172,3 +172,59 @@ fn loads_ply_and_dae_by_extension() {
     assert_eq!(mesh.face_count(), 1);
     assert_eq!(mesh.vertex_count(), 3);
 }
+
+#[test]
+#[ignore = "Requires optional Blender FBX fixtures"]
+fn loads_animated_fbx_skeleton_and_clip() {
+    let mesh = load(&fixture("cubby_animated_stick.fbx")).expect("带动画的 FBX 应能加载");
+    let armature = mesh.armature.as_ref().expect("带动画的 FBX 应带骨架");
+    assert_eq!(armature.nodes.len(), 2, "应提取到两根骨骼");
+    assert_eq!(armature.nodes[0].name, "RootBone");
+    assert_eq!(armature.nodes[0].parent, None);
+    assert_eq!(armature.nodes[1].name, "ArmBone");
+    assert_eq!(armature.nodes[1].parent, Some(0));
+    assert_eq!(armature.nodes[1].transform.translation, [0.0, 1.0, 0.0]);
+
+    assert!(armature.has_skin(), "蒙皮簇应合并为一套 Skin");
+    assert_eq!(armature.skins.len(), 1);
+    assert_eq!(armature.skins[0].joints, vec![0, 1]);
+    assert_eq!(armature.weights.len(), mesh.positions.len());
+    assert!(armature.vertex_skin.iter().all(|skin| *skin == 0), "所有顶点都应有权重");
+
+    assert_eq!(armature.clips.len(), 1, "只保留有实际变化的片段");
+    let clip = &armature.clips[0];
+    assert_eq!(clip.name, "CubbyWave");
+    assert!((clip.duration - 1.0).abs() < 1e-4, "片段时长应约为 1 秒：{}", clip.duration);
+    assert_eq!(clip.fps, Some(30.0));
+
+    // 骨骼辅助线：静止姿态下从根骨骼指向子骨骼。
+    let rest = armature.sample(0, 0.0);
+    assert_eq!(armature.bone_segments(&rest), vec![([0.0, 0.0, 0.0], [0.0, 1.0, 0.0])]);
+
+    // t=0.5 时 ArmBone 绕 Z 轴旋转 60°，带动蒙皮顶点弯曲。
+    let mid = armature.sample(0, 0.5);
+    let joints = armature.joint_matrices(&mid);
+    let (positions, _) = armature.deform(&mesh, &joints);
+    let top = mesh
+        .positions
+        .iter()
+        .position(|p| (p[0] - 0.25).abs() < 1e-5 && (p[1] - 2.0).abs() < 1e-5)
+        .expect("应有顶部顶点");
+    let moved = positions[top];
+    let expected = [-0.741_025, 1.716_506, 0.0];
+    for axis in 0..3 {
+        assert!(
+            (moved[axis] - expected[axis]).abs() < 1e-3,
+            "变形结果 {moved:?} 应接近 {expected:?}"
+        );
+    }
+    // 根骨骼一侧的顶点保持不动。
+    let bottom = mesh
+        .positions
+        .iter()
+        .position(|p| (p[0] + 0.25).abs() < 1e-5 && p[1].abs() < 1e-5)
+        .unwrap();
+    for axis in 0..3 {
+        assert!((positions[bottom][axis] - mesh.positions[bottom][axis]).abs() < 1e-5);
+    }
+}

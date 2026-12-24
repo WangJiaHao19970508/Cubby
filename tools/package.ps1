@@ -328,6 +328,11 @@ if ($SkipSetup) {
 }
 
 Step 'cargo build --target x86_64-pc-windows-gnu --release -p cubby-setup'
+# dist\cubby-gpui.exe 是 Copy-Item 拷过来的，会保留旧时间戳；如果它比上次
+# 生成安装器的时间还早，cargo 会误以为 build.rs 的输入没变，跳过重打，
+# 结果新安装包里装的还是旧版主程序。强制触发一次 build.rs 重写载荷。
+$setupBuildRs = Join-Path $repo 'crates\cubby-setup\build.rs'
+if (Test-Path $setupBuildRs) { (Get-Item $setupBuildRs).LastWriteTime = Get-Date }
 Push-Location $repo
 try {
     cargo build --target x86_64-pc-windows-gnu --release -p cubby-setup

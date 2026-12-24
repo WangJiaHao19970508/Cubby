@@ -6,7 +6,7 @@
 
 可直接在 GitHub Releases 下载 Windows 安装包，无需自行编译环境：
 
-- [下载最新版 Cubby 安装包](https://github.com/WangJiaHao19970508/Cubby/releases/latest)（当前版本 `Cubby-0.1.352-Setup.exe`，适用于 Windows 10 / 11 64 位）
+- [下载最新版 Cubby 安装包](https://github.com/WangJiaHao19970508/Cubby/releases/latest)（适用于 Windows 10 / 11 64 位；Releases 里的安装包可能落后于源码，当前源码版本为 `0.1.355`）
 - 安装包已内置主程序、FFmpeg / FFprobe 与浏览器扩展，双击安装即可使用。
 
 ## 从源码运行
@@ -22,6 +22,6 @@ cargo build --locked --release -p cubby-gpui --target x86_64-pc-windows-gnu
 
 ## 源码与许可
 
-桌面版 0.1.352 的公开源码快照，配套扩展 1.1.3。公开构建采用 Windows 字体和生成的 LUT 测试色卡。Blender 缩略图组件从本机安装目录查找。公开源码快照未附带商业字体、外部 DLL、FFmpeg、个人素材或可选的 FBX 和 Wave.glb 测试资源（Release 安装包内已内置运行所需的 FFmpeg 与浏览器扩展）。
+桌面版 0.1.355 的公开源码快照，配套扩展 1.1.3。公开构建采用 Windows 字体和生成的 LUT 测试色卡。Blender 缩略图组件从本机安装目录查找。公开源码快照未附带商业字体、外部 DLL、FFmpeg、个人素材或可选的 FBX 和 Wave.glb 测试资源（Release 安装包内已内置运行所需的 FFmpeg 与浏览器扩展）。
 
 原创代码采用 MIT 许可。第三方内容保留各自许可，详见 `licenses` 和 `vendor/gpu-allocator`。内置环境贴图来自 Poly Haven（CC0），分别为 Ferndale Studio 03 和 Pergola Walkway。图标来自 Lucide 和 kubai-icons，FBX 加载使用 ufbx。

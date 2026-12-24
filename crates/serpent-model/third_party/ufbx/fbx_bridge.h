@@ -43,6 +43,32 @@ typedef struct {
 	const char *relative_filename;
 } serpent_fbx_texture;
 
+/* 骨架节点（节点局部 TRS；只导出骨骼及其祖先节点，根节点省略）。
+ * 按拓扑序排列：父节点下标一定小于子节点下标。 */
+typedef struct {
+	float translation[3];
+	float rotation[4]; /* xyzw */
+	float scale[3];
+	uint32_t parent;   /* 0xFFFFFFFF 表示无父节点 */
+	const char *name;  /* NUL 结尾，归属内部 scene */
+} serpent_fbx_node;
+
+/* 一套合并后的蒙皮关节：一个蒙皮簇一条（可重复指向同一节点）。 */
+typedef struct {
+	uint32_t node;          /* serpent_fbx_node 下标 */
+	float inverse_bind[16]; /* 列主序（col * 4 + row），同 Rust anim::Mat4 */
+} serpent_fbx_joint;
+
+/* 一个动画片段：按原帧率采样节点局部 TRS。 */
+typedef struct {
+	const char *name; /* 归属内部 scene */
+	float duration;   /* 秒 */
+	float fps;
+	uint32_t frame_count;
+	/* frame_count * node_count * 10 个 float；[帧][节点] = T3, Q4(xyzw), S3 */
+	float *samples;
+} serpent_fbx_clip;
+
 typedef struct {
 	float *positions;   /* 3 * vertex_count，世界空间 */
 	float *normals;     /* 3 * vertex_count，缺法线时全 0 */
@@ -61,6 +87,18 @@ typedef struct {
 
 	serpent_fbx_texture *textures;
 	uint32_t texture_count;
+
+	/* 骨架 / 蒙皮 / 动画（静态模型全部为 0/NULL）。 */
+	serpent_fbx_node *nodes;
+	uint32_t node_count;
+
+	serpent_fbx_joint *joints;
+	uint32_t joint_count;
+
+	uint32_t *skin_joints;  /* 4 * vertex_count，指向 joints[]；0xFFFFFFFF = 无效槽 */
+	float *skin_weights;    /* 4 * vertex_count，已归一化 */
+	serpent_fbx_clip *clips;
+	uint32_t clip_count;
 
 	/* 内部持有：ufbx_scene*，由 serpent_fbx_free 释放。 */
 	void *owned_scene;

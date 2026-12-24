@@ -2,7 +2,7 @@
 name = "cubby-gpui"
 # 显式版本：GPUI 线独立迭代，标题栏的 vX.Y.Z 就是「你有没有在用新构建」的直观标记。
 # 不要改回 version.workspace（那会被 egui 版锁住，用户看不出 GPUI 是否更新）。
-version = "0.1.352"
+version = "0.1.355"
 edition = "2024"
 license.workspace = true
 

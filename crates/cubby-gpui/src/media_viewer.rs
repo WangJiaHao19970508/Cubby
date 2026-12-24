@@ -387,12 +387,12 @@ impl ModelView {
         let view = Self {
             mesh: Arc::new(mesh), camera, mode,
             env_path: None, env_load: None, light_preset: 0, environment, env_background: false, ground: true,
-            nav_tool: ModelNavTool::Orbit, hide_panel: false, show_info: true, edit_color: false, slider: None, middle: None, exposure: 1.0,
+            nav_tool: ModelNavTool::Orbit, hide_panel: false, show_info: true, show_skeleton_list: true, edit_color: false, slider: None, middle: None, exposure: 1.0,
             tuning: serpent_model::MaterialTuning::default(), stats,
             textures, has_uv, map_thumbs, map_channel,
             texture_filter: None, texture_open: None, texture_zoom: 1.0, texture_preview: None,
             material_query: String::new(),
-            clip_index: 0, clip_time: 0., clip_playing: false,
+            clip_index: 0, clip_time: 0., clip_playing: false, clip_menu_open: false,
             cutting: false, loop_range: None, loop_drag: None, loop_track: Rc::new(Cell::new(Bounds::default())),
             playback_speed: 1.0, posed: None, show_bones: false, selected_joint: None, selected: None,
             morph_override: vec![None; morph_count], sync_audio: None,
@@ -612,6 +612,8 @@ struct ModelView {
     nav_tool: ModelNavTool,
     hide_panel: bool,
     show_info: bool,
+    /// 视口左侧的「骨架层级」浮卡是否展开（眼睛按钮收起）。
+    show_skeleton_list: bool,
     edit_color: bool,
     slider: Option<(ModelSlider, Bounds<Pixels>)>,
     middle: Option<Point<Pixels>>,
@@ -638,6 +640,8 @@ struct ModelView {
     clip_index: usize,
     clip_time: f32,
     clip_playing: bool,
+    /// 时间轴上「动画片段」下拉列表是否展开。
+    clip_menu_open: bool,
     cutting: bool,
     loop_range: Option<(f32, f32)>,
     /// 正在拖动的循环区间端点（move/up 交给全窗口遮罩，避免 hitbox 限制）。
@@ -3220,70 +3224,192 @@ impl Root {
         if let Some(dialog)=self.texture_browser(cx){panel=panel.child(dialog);}
         self.finish_panel(panel, cx)
     }
-    /// 模型动画时间轴：片段切换 / 播放暂停 / 逐帧 / 变速 / 循环范围。
+    /// 模型动画时间轴：和视频控制条同款的两排圆角控制条。
+    /// 上排：片段选择（下拉列表）→ 轨道 → 时间/帧读数；
+    /// 下排：逐帧 / 倍速 · 播放暂停 · 循环 / 截取 / 同步音频。
     fn model_timeline(&mut self, cx: &mut Context<Self>) -> Div {
         let pal = self.pal();
-        let (clip_index, clip_time, playing, speed, duration, clip_count, clip_names, loop_range, fps) = {
+        let narrow = self.viewer.media.area().0 < 900.;
+        let (clip_index, clip_time, playing, speed, duration, clip_names, loop_range, fps, cutting, clip_menu, audio_label) = {
             let Some(model) = &self.viewer.media.model else { return div() };
             let armature = model.mesh.armature.as_ref();
             let clip = armature.and_then(|a| a.clips.get(model.clip_index));
             (
                 model.clip_index, model.clip_time, model.clip_playing, model.playback_speed,
                 clip.map(|c| c.duration).unwrap_or(0.),
-                armature.map(|a| a.clips.len()).unwrap_or(0),
                 armature.map(|a| a.clips.iter().map(|c| c.name.clone()).collect::<Vec<_>>()).unwrap_or_default(),
                 model.loop_range,
-                // yw-look 0.5.1：按文件自身帧率显示；没有元数据时回退 24fps。
+                // 按文件自身帧率显示；没有元数据时回退 24fps。
                 clip.and_then(|c| c.fps).unwrap_or(24.0).max(1.0),
+                model.cutting,
+                model.clip_menu_open,
+                model.sync_audio.as_ref().map(|a| {
+                    a.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "音频".into())
+                }),
             )
         };
-        let row = div().h(px(40.)).flex_shrink_0().px(px(10.)).flex().items_center().gap(px(8.))
-            .bg(rgb(pal.bg)).border_t_1().border_color(rgb(pal.line));
-        let mut row = row.child(
-            div().id("model-play").w(px(28.)).h(px(24.)).flex().items_center().justify_center()
-                .rounded(px(5.)).cursor_pointer().bg(rgb(pal.widget)).hover(move |s| s.bg(rgb(pal.hover)))
+        let clip_count = clip_names.len();
+        let clip_name = clip_names.get(clip_index).cloned().unwrap_or_default();
+        let clip_label = if clip_name.is_empty() {
+            format!("{} {}/{}", crate::i18n::tr("动画片段"), clip_index + 1, clip_count)
+        } else {
+            format!("{} {}/{} · {}", crate::i18n::tr("动画片段"), clip_index + 1, clip_count, clip_name)
+        };
+        // 配色与 `viewer_transport` 完全一致：深色主题黑底圆角块，浅色跟卡片色。
+        let on_dark = self.store.settings.dark;
+        let paper = !on_dark && self.store.settings.paper;
+        let (ink, weak, track_bg, seg_bg, seg_on): (u32, u32, u32, u32, u32) = if on_dark {
+            (0xd7dbdf, 0x8c939a, 0x2c3035, 0x2a2e33, 0x0f1114)
+        } else if paper {
+            (pal.text, pal.weak, pal.inset, pal.bg, pal.active)
+        } else {
+            (0x2b3036, 0x7a828b, 0xe4e8ed, 0xf1f4f7, 0xffffff)
+        };
+        let hover_bg: u32 = if on_dark { 0x23272c } else if paper { pal.hover } else { 0xeaeef3 };
+        let menu_bg: u32 = if on_dark { 0x17191c } else if paper { pal.card } else { 0xffffff };
+        let menu_line: u32 = if on_dark { 0x34383d } else if paper { pal.line } else { 0xe2e4e7 };
+        let card_bg: u32 = if on_dark { 0x000000 } else if paper { pal.card } else { 0xffffff };
+        let card_line: u32 = if paper { pal.line } else { 0xe6e9ed };
+
+        // ---------------- 上排：片段选择器 + 轨道 + 读数 ----------------
+        let mut clip_cell = div().relative().flex_shrink_0().child(
+            div().id("model-clip").h(px(24.)).max_w(px(if narrow { 150. } else { 230. })).px(px(9.))
+                .flex().items_center().gap(px(4.)).rounded(px(6.)).bg(rgb(seg_bg))
+                .hover(move |s| s.bg(rgb(hover_bg))).cursor_pointer()
+                .text_size(px(11.5)).text_color(rgb(if clip_menu { ink } else { weak }))
                 .on_click(cx.listener(|s, _, _, cx| {
-                    if let Some(m) = &mut s.viewer.media.model {
-                        m.clip_playing = !m.clip_playing;
-                    }
+                    if let Some(m) = &mut s.viewer.media.model { m.clip_menu_open = !m.clip_menu_open; }
                     cx.notify();
                 }))
-                .child(if playing { "❚❚" } else { "▶" }),
+                .child(div().max_w(px(if narrow { 110. } else { 190. })).overflow_hidden().text_ellipsis().whitespace_nowrap().child(clip_label))
+                .child(icon(if clip_menu { "chevron-down" } else { "chevron-right" }, 11.0, if clip_menu { ink } else { weak })),
         );
-        // 片段切换（上一 / 下一）
-        row = row.child(
-            div().id("model-clip-prev").w(px(24.)).h(px(24.)).flex().items_center().justify_center()
-                .rounded(px(5.)).cursor_pointer().bg(rgb(pal.widget)).hover(move |s| s.bg(rgb(pal.hover)))
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    if let Some(m) = &mut s.viewer.media.model {
-                        m.clip_index = (m.clip_index + clip_count - 1) % clip_count.max(1);
-                        m.loop_range=None; m.cutting=false;
-                        m.clip_time = 0.; m.invalidate_pose();
+        if clip_menu {
+            // 往上弹（控制条贴在预览区底部，往下会被窗口下沿吃掉）。
+            // 和倍速菜单同款：显式高度 + occlude + on_mouse_down，保证整条都能点中。
+            let menu_h = ((clip_count.max(1) as f32) * 25. + 8.).min(240.);
+            let mut list = div().id("model-clip-menu").absolute().left(px(0.)).bottom(px(28.))
+                .w(px(230.)).h(px(menu_h)).p(px(4.)).rounded(px(8.)).bg(rgb(menu_bg))
+                .border_1().border_color(rgb(menu_line)).occlude()
+                .flex().flex_col().gap(px(1.)).overflow_y_scroll();
+            for index in 0..clip_count {
+                let active = index == clip_index;
+                let label = clip_names.get(index).cloned().unwrap_or_default();
+                let label = if label.is_empty() { format!("片段 {}", index + 1) } else { format!("{} · {}", index + 1, label) };
+                list = list.child(
+                    div().id(("model-clip-item", index)).h(px(24.)).px(px(8.)).flex_shrink_0()
+                        .flex().items_center().justify_between().gap(px(6.)).rounded(px(5.))
+                        .cursor_pointer().hover(move |s| s.bg(rgb(hover_bg)))
+                        .text_size(px(11.5)).text_color(rgb(if active { ink } else { weak }))
+                        .on_mouse_down(MouseButton::Left, cx.listener(move |s, _: &MouseDownEvent, _, cx| {
+                            if let Some(m) = &mut s.viewer.media.model {
+                                m.clip_index = index;
+                                m.clip_time = 0.;
+                                m.loop_range = None;
+                                m.loop_drag = None;
+                                m.cutting = false;
+                                m.clip_menu_open = false;
+                                m.invalidate_pose();
+                            }
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(label))
+                        .child(if active {
+                            icon("check", 11.0, 0x4a9eff).into_any_element()
+                        } else {
+                            div().w(px(11.)).into_any_element()
+                        }),
+                );
+            }
+            clip_cell = clip_cell.child(list);
+        }
+        let frame = (clip_time * fps).round() as u32;
+        let total_frames = (duration * fps).round() as u32;
+        let readout = if narrow {
+            format!("{clip_time:.2}/{duration:.2}s")
+        } else {
+            format!("{frame}/{total_frames} 帧 · {clip_time:.2}/{duration:.2}s · {fps} fps")
+        };
+        let mut top = div().flex().items_center().gap(px(10.)).min_w_0()
+            .child(clip_cell);
+        // 进度轨：和视频同一套 canvas 画法（4px 细轨 + 蓝色进度 + 绿色循环范围 + 光标线）。
+        let ratio = if duration > 0. { (clip_time / duration).clamp(0., 1.) as f32 } else { 0. };
+        let track_cell = self.viewer.media.model.as_ref()
+            .map(|m| m.loop_track.clone())
+            .unwrap_or_else(|| Rc::new(Cell::new(Bounds::default())));
+        let measured = track_cell.clone();
+        let seek_cell = track_cell.clone();
+        let duration_cell = duration;
+        top = top.child(
+            div().id("model-track").flex_1().min_w_0().h(px(18.)).flex().items_center().cursor_pointer()
+                .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    let bounds = seek_cell.get();
+                    if bounds.size.width <= px(0.) { return; }
+                    let ratio = (f32::from(e.position.x - bounds.left()) / f32::from(bounds.size.width).max(1.)).clamp(0., 1.);
+                    let mut grabbed = None;
+                    if let Some((from, to)) = loop_range {
+                        let len = duration_cell.max(1e-3);
+                        let (a, b) = ((from / len).clamp(0., 1.), (to / len).clamp(0., 1.));
+                        let (da, db) = ((ratio - a).abs(), (ratio - b).abs());
+                        if da.min(db) * f32::from(bounds.size.width) <= 9. {
+                            grabbed = Some(if da <= db { LoopHandle::Start } else { LoopHandle::End });
+                        }
                     }
-                    cx.notify();
-                })).child("◀"),
-        ).child(
-            div().id("model-clip-next").w(px(24.)).h(px(24.)).flex().items_center().justify_center()
-                .rounded(px(5.)).cursor_pointer().bg(rgb(pal.widget)).hover(move |s| s.bg(rgb(pal.hover)))
-                .on_click(cx.listener(move |s, _, _, cx| {
                     if let Some(m) = &mut s.viewer.media.model {
-                        m.clip_index = (m.clip_index + 1) % clip_count.max(1);
-                        m.clip_time = 0.; m.invalidate_pose();
-                        m.loop_range=None; m.cutting=false;
+                        m.clip_menu_open = false;
+                        if let Some(handle) = grabbed {
+                            m.loop_drag = Some(handle);
+                        } else {
+                            m.clip_time = ratio * duration_cell;
+                            m.invalidate_pose();
+                        }
                     }
+                    cx.stop_propagation();
                     cx.notify();
-                })).child("▶"),
+                }))
+                .child(canvas(
+                    move |bounds, _, _| { measured.set(bounds); },
+                    move |bounds, _, window, _| {
+                        let track = Bounds::new(
+                            point(bounds.origin.x, bounds.origin.y + bounds.size.height / 2. - px(2.)),
+                            size(bounds.size.width, px(4.)),
+                        );
+                        window.paint_quad(fill(track, rgb(track_bg)));
+                        window.paint_quad(fill(
+                            Bounds::new(track.origin, size(track.size.width * ratio, track.size.height)),
+                            rgb(0x4a9eff),
+                        ));
+                        if let Some((from, to)) = loop_range {
+                            let len = duration_cell.max(1e-3);
+                            let a = (from / len).clamp(0., 1.);
+                            let b = (to / len).clamp(0., 1.);
+                            let x = track.left() + track.size.width * a;
+                            let y = track.left() + track.size.width * b;
+                            window.paint_quad(fill(Bounds::new(point(x, track.top() - px(2.)), size(y - x, px(8.))), rgba(0x22c55e80)));
+                            for at in [x, y] {
+                                window.paint_quad(fill(Bounds::new(point(at - px(2.), bounds.top() + px(1.)), size(px(4.), px(16.))), rgb(0x22c55e)));
+                            }
+                            let cursor = track.left() + track.size.width * ratio;
+                            window.paint_quad(fill(Bounds::new(point(cursor - px(1.), bounds.top() + px(3.)), size(px(2.), px(12.))), rgb(ink)));
+                        }
+                    },
+                ).size_full()),
         );
-        let name = clip_names.get(clip_index).cloned().unwrap_or_default();
-        row = row.child(div().text_size(px(10.5)).text_color(rgb(pal.text))
-            .child(if name.is_empty() { format!("片段 {}/{}", clip_index + 1, clip_count) } else { name }));
-        // 逐帧
-        for (step_index, (step, label)) in [(-1.0f32, "−1"), (1.0f32, "+1")].into_iter().enumerate() {
-            row = row.child(
-                div().id(("model-step", step_index)).h(px(24.)).px(px(6.)).flex().items_center().justify_center()
-                    .rounded(px(5.)).cursor_pointer().bg(rgb(pal.widget)).hover(move |s| s.bg(rgb(pal.hover)))
+        top = top.child(div().flex_shrink_0().whitespace_nowrap().text_size(px(11.5)).text_color(rgb(ink)).child(readout));
+
+        // ---------------- 下排：逐帧 / 倍速 · 播放 · 循环 / 截取 / 音频 ----------------
+        let mut left = div().flex_1().min_w_0().flex().items_center().gap(px(6.));
+        for (step_index, (step, text)) in [(-1.0f32, "−1"), (1.0f32, "+1")].into_iter().enumerate() {
+            let label = if narrow { text.to_string() } else { format!("{text} 帧") };
+            left = left.child(
+                div().id(("model-step", step_index)).flex_shrink_0().h(px(24.)).px(px(8.))
+                    .flex().items_center().justify_center().rounded(px(6.)).bg(rgb(seg_bg))
+                    .hover(move |s| s.bg(rgb(hover_bg))).cursor_pointer()
+                    .text_size(px(11.5)).text_color(rgb(weak))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         if let Some(m) = &mut s.viewer.media.model {
+                            m.clip_menu_open = false;
                             let d = m.mesh.armature.as_ref()
                                 .and_then(|a| a.clips.get(m.clip_index)).map(|c| c.duration).unwrap_or(0.);
                             m.clip_time = (m.clip_time + step / fps).clamp(0., d);
@@ -3294,12 +3420,14 @@ impl Root {
                     })).child(label),
             );
         }
-        // 变速：0.25 / 0.5 / 1 / 2 / 4 循环
-        row = row.child(
-            div().id("model-speed").h(px(24.)).px(px(8.)).flex().items_center().justify_center()
-                .rounded(px(5.)).cursor_pointer().bg(rgb(pal.widget)).hover(move |s| s.bg(rgb(pal.hover)))
+        // 变速：0.25 / 0.5 / 1 / 2 / 4 循环（样式照视频倍速钮）。
+        left = left.child(
+            div().id("model-speed").flex_shrink_0().h(px(24.)).px(px(9.)).flex().items_center().justify_center()
+                .rounded(px(6.)).bg(rgb(seg_bg)).hover(move |s| s.bg(rgb(hover_bg)))
+                .text_size(px(11.5)).text_color(rgb(weak)).cursor_pointer()
                 .on_click(cx.listener(|s, _, _, cx| {
                     if let Some(m) = &mut s.viewer.media.model {
+                        m.clip_menu_open = false;
                         m.playback_speed = match m.playback_speed {
                             x if x < 0.3 => 0.5,
                             x if x < 0.8 => 1.0,
@@ -3311,122 +3439,106 @@ impl Root {
                     cx.notify();
                 })).child(format!("{speed:.2}x")),
         );
-        // 时间 / 帧号
-        let frame = (clip_time * fps).round() as u32;
-        let total_frames = (duration * fps).round() as u32;
-        // 进度轨：点击跳转；开启循环后两端各有一个可拖手柄。
-        // 手柄的 move/up 交给全窗口遮罩，避免 GPUI 元素 hitbox 一离开就收不到事件。
-        let track_cell = self.viewer.media.model.as_ref()
-            .map(|m| m.loop_track.clone())
-            .unwrap_or_else(|| Rc::new(Cell::new(Bounds::default())));
-        let measured = track_cell.clone();
-        let seek_cell = track_cell.clone();
-        let mut track = div().flex_1().min_w_0().h(px(18.)).relative().rounded(px(4.))
-            .on_children_prepainted(move |children, window, _| {
-                if let Some(bounds) = children.first() {
-                    measured.set(Bounds::new(bounds.origin + window.element_offset(), bounds.size));
-                }
-            })
-            .id("model-track").bg(rgb(pal.well)).cursor_pointer()
-            .on_mouse_down(MouseButton::Left, cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                let bounds = seek_cell.get();
-                if bounds.size.width <= px(0.) { return; }
-                let ratio = (f32::from(e.position.x - bounds.left()) / f32::from(bounds.size.width).max(1.)).clamp(0., 1.);
-                if let Some(m) = &mut s.viewer.media.model {
-                    let d = m.mesh.armature.as_ref()
-                        .and_then(|a| a.clips.get(m.clip_index)).map(|c| c.duration).unwrap_or(0.);
-                    m.clip_time = ratio * d;
-                    m.invalidate_pose();
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .child(div().h_full().w(gpui::relative(if duration > 0. { (clip_time / duration).clamp(0., 1.) } else { 0. })).bg(rgb(pal.accent)));
-        if let Some((from, to)) = loop_range {
-            let len = duration.max(1e-3);
-            let a = (from / len).clamp(0., 1.);
-            let b = (to / len).clamp(0., 1.);
-            track = track.child(
-                div().absolute().top_0().h_full().left(gpui::relative(a))
-                    .w(gpui::relative((b - a).max(0.)))
-                    .bg(rgba(0x22c55e7a)).occlude(),
+        let mut bottom = div().flex().items_center().mt(px(6.)).min_w_0()
+            .child(left)
+            .child(
+                div().id("model-play").w(px(30.)).h(px(26.)).flex_shrink_0().flex().items_center().justify_center()
+                    .rounded(px(6.)).cursor_pointer().hover(move |s| s.bg(rgb(hover_bg)))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if let Some(m) = &mut s.viewer.media.model {
+                            m.clip_menu_open = false;
+                            m.clip_playing = !m.clip_playing;
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon(if playing { "pause" } else { "play" }, 13.0, ink)),
             );
-            for (handle, ratio) in [(LoopHandle::Start, a), (LoopHandle::End, b)] {
-                track = track.child(
-                    div().absolute().top_0().h_full().w(px(8.)).left(gpui::relative(ratio))
-                        .bg(rgb(0x22c55e)).occlude().cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, cx.listener(move |s, _, _, cx| {
-                            if let Some(m) = &mut s.viewer.media.model { m.loop_drag = Some(handle); }
-                            cx.stop_propagation();
-                            cx.notify();
-                        })),
-                );
-            }
-        }
-        row = row.child(track);
-        row = row.child(div().text_size(px(10.5)).text_color(rgb(pal.weak))
-            .child(format!("{frame}/{total_frames} 帧 · {clip_time:.2}/{duration:.2}s · {fps} fps")));
-        let cutting = self.viewer.media.model.as_ref().is_some_and(|m|m.cutting);
-        for (id,cut,symbol) in [("model-loop",false,"refresh"),("model-cut",true,"scissors")] {
+        let mut right = div().flex_1().min_w_0().flex().items_center().justify_end().gap(px(5.));
+        for (id, cut, symbol, label) in [("model-loop", false, "refresh", "范围循环"), ("model-cut", true, "scissors", "截取片段")] {
             let active = loop_range.is_some() && cutting == cut;
-            row = row.child(div().id(id).h(px(24.)).px(px(6.)).flex().items_center().gap(px(3.))
-                .bg(rgb(if active {pal.active} else {pal.widget})).rounded(px(5.)).cursor_pointer()
-                .child(icon(symbol,14.,if active {pal.accent} else {pal.text}))
-                .child(crate::i18n::tr(if cut {"截取片段"} else {"范围循环"}))
-                .on_click(cx.listener(move |s,_,_,cx|{
-                    if let Some(m)=&mut s.viewer.media.model {
-                        m.loop_drag=None;
-                        m.cutting=cut && !active;
-                        m.loop_range=if active {None} else {Some(m.loop_range.unwrap_or((0.,duration)))};
-                    }
-                    cx.notify();
-                })));
+            let color = if active { pal.accent } else { weak };
+            right = right.child(
+                div().id(id).flex_shrink_0().h(px(24.)).px(px(6.)).flex().items_center().gap(px(3.))
+                    .rounded(px(6.)).cursor_pointer()
+                    .bg(rgb(if active { seg_on } else { seg_bg })).hover(move |s| s.bg(rgb(hover_bg)))
+                    .text_size(px(11.)).text_color(rgb(color))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if let Some(m) = &mut s.viewer.media.model {
+                            m.clip_menu_open = false;
+                            m.loop_drag = None;
+                            m.cutting = cut && !active;
+                            m.loop_range = if active { None } else { Some(m.loop_range.unwrap_or((0., duration))) };
+                        }
+                        cx.notify();
+                    }))
+                    .child(icon(symbol, 13.0, color))
+                    .when(!narrow, |d| d.child(crate::i18n::tr(label))),
+            );
         }
         if cutting {
-            row=row.child(self.button("model-confirm-cut",crate::i18n::tr("确认截取"))
-                .on_click(cx.listener(|s,_,_,cx|{s.viewer.media.export_range();cx.notify();})));
+            right = right.child(
+                div().id("model-confirm-cut").flex_shrink_0().h(px(24.)).px(px(6.)).flex().items_center().gap(px(3.))
+                    .rounded(px(6.)).cursor_pointer().bg(rgb(seg_bg)).hover(move |s| s.bg(rgb(hover_bg)))
+                    .text_size(px(11.)).text_color(rgb(ink))
+                    .on_click(cx.listener(|s, _, _, cx| { s.viewer.media.export_range(); cx.notify(); }))
+                    .child(icon("check", 14.0, ink))
+                    .when(!narrow, |d| d.child(crate::i18n::tr("确认截取"))),
+            );
         }
         // yw-look 0.5.0：把音频文件拖到时间轴挂载，播放动画时同步播放。
-        let audio_label = self.viewer.media.model.as_ref()
-            .and_then(|m| m.sync_audio.as_ref())
-            .map(|a| a.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "音频".into()));
-        row = row.child(
-            div().id("model-audio").h(px(24.)).px(px(8.)).flex().items_center().justify_center()
-                .rounded(px(5.)).cursor_pointer()
-                .bg(rgb(if audio_label.is_some() { pal.active } else { pal.widget }))
-                .hover(move |s| s.bg(rgb(pal.hover)))
+        let audio_color = if audio_label.is_some() { pal.accent } else { weak };
+        let audio_text = match &audio_label {
+            Some(label) => {
+                let short: String = label.chars().take(10).collect();
+                format!("♪ {short}")
+            }
+            None => crate::i18n::tr("拖入音频").to_owned(),
+        };
+        right = right.child(
+            div().id("model-audio").flex_shrink_0().h(px(24.)).px(px(6.)).flex().items_center().gap(px(3.))
+                .rounded(px(6.)).cursor_pointer()
+                .bg(rgb(if audio_label.is_some() { seg_on } else { seg_bg })).hover(move |s| s.bg(rgb(hover_bg)))
+                .text_size(px(11.)).text_color(rgb(audio_color))
                 .on_click(cx.listener(|s, _, _, cx| {
-                    // 有音频时点一下卸载；没有时提示拖音频进来。
                     if let Some(m) = &mut s.viewer.media.model {
+                        m.clip_menu_open = false;
                         if m.sync_audio.is_some() {
                             m.unmount_audio();
                         } else {
-                            s.status = "把音频文件拖到时间轴即可同步播放".into();
+                            s.status = crate::i18n::tr("把音频文件拖到时间轴即可同步播放").into();
                             s.status_bad = false;
                         }
                     }
                     cx.notify();
                 }))
-                .child(if let Some(label) = &audio_label {
-                    let short: String = label.chars().take(12).collect();
-                    SharedString::from(format!("♪ {short}"))
-                } else {
-                    SharedString::from("♪ 拖入音频")
-                }),
+                .child(icon("tool-volume-on", 13.0, audio_color))
+                .when(!narrow, |d| d.child(div().whitespace_nowrap().child(audio_text))),
         );
-        row.on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
-            let Some(path) = paths.paths().iter().find(|p| {
-                p.extension().map(|e| serpent_core::media::is_audio_extension(&e.to_string_lossy())).unwrap_or(false)
-            }).cloned() else { return; };
-            if let Some(m) = &mut s.viewer.media.model {
-                match m.mount_audio(path) {
-                    Ok(name) => { s.status = format!("已挂载同步音频：{name}"); s.status_bad = false; }
-                    Err(error) => { s.status = format!("音频挂载失败：{error}"); s.status_bad = true; }
+        bottom = bottom.child(right);
+
+        // 外层留一圈边距，和内层圆角卡片一起对齐视频控制条；min_w_0 保证不会顶进右侧参数栏。
+        div().flex_shrink_0().min_w_0().relative().px(px(12.)).pb(px(10.)).pt(px(4.))
+            .child(
+                div().w_full().min_w_0().px(px(12.)).py(px(8.)).rounded(px(12.))
+                    .bg(rgb(card_bg))
+                    .when(!on_dark, |d| d.border_1().border_color(rgb(card_line)))
+                    .flex().flex_col().min_w_0()
+                    .child(top).child(bottom),
+            )
+            .on_drop(cx.listener(|s, paths: &ExternalPaths, _, cx| {
+                let Some(path) = paths.paths().iter().find(|p| {
+                    p.extension().map(|e| serpent_core::media::is_audio_extension(&e.to_string_lossy())).unwrap_or(false)
+                }).cloned() else { return; };
+                if let Some(m) = &mut s.viewer.media.model {
+                    match m.mount_audio(path) {
+                        Ok(name) => { s.status = format!("已挂载同步音频：{name}"); s.status_bad = false; }
+                        Err(error) => { s.status = format!("音频挂载失败：{error}"); s.status_bad = true; }
+                    }
                 }
-            }
-            cx.stop_propagation(); cx.notify();
-        }))
+                cx.stop_propagation(); cx.notify();
+            }))
     }
+
     /// 模型参数栏里的一行可选按钮。
     fn side_select(&self, id: impl Into<ElementId>, label: impl Into<SharedString>, active: bool, pal: crate::theme::Palette) -> Stateful<Div> {
         div().id(id).flex_shrink_0().h(px(24.)).px(px(8.)).flex().items_center().rounded(px(5.))
@@ -3464,20 +3576,6 @@ impl Root {
         let texture_filter = model.texture_filter;
         let material_query = model.material_query.clone();
         let has_uv = model.has_uv;
-        let joint_names: Vec<String> = model.mesh.armature.as_ref()
-            .map(|a| a.nodes.iter().map(|n| if n.name.is_empty() { crate::i18n::tr("（未命名）").to_string() } else { n.name.clone() }).collect())
-            .unwrap_or_default();
-        let joint_depths: Vec<usize> = {
-            let a = model.mesh.armature.as_ref();
-            let mut d = vec![0usize; a.map(|x| x.nodes.len()).unwrap_or(0)];
-            if let Some(a) = a {
-                for (i, n) in a.nodes.iter().enumerate() {
-                    d[i] = n.parent.map(|p| d.get(p).copied().unwrap_or(0) + 1).unwrap_or(0);
-                }
-            }
-            d
-        };
-        let selected_joint = model.selected_joint;
         let morph_names: Vec<String> = model.mesh.morphs.iter().map(|m| m.name.clone()).collect();
         let morph_weights: Vec<f32> = (0..morph_names.len()).map(|i| model.morph_weight(i)).collect();
         let morph_animated = model.mesh.armature.as_ref()
@@ -3633,31 +3731,6 @@ impl Root {
                 }
                 cx.notify();
             }))));
-        // 骨架层级树：点节点 = 标签黄色高亮 + 相机聚焦到该关节。
-        if !joint_names.is_empty() {
-            side = side.child(head(format!("{} ({})",crate::i18n::tr("骨架层级"),joint_names.len())));
-            for (index, name) in joint_names.iter().enumerate() {
-                let indent = joint_depths.get(index).copied().unwrap_or(0).min(8);
-                let active = selected_joint == Some(index);
-                let label = format!("{}{}", "  ".repeat(indent), name);
-                side = side.child(self.side_select(("model-joint", index), label, active, pal)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        if let Some(m) = &mut s.viewer.media.model {
-                            m.selected_joint = Some(index);
-                            // 用当前姿态算该节点世界坐标并聚焦。
-                            if let Some(a) = &m.mesh.armature {
-                                let local = a.sample(m.clip_index, m.clip_time);
-                                if let Some((pos, _, _)) = a.node_positions(&local).get(index) {
-                                    m.camera.target = *pos;
-                                    m.camera.distance = (m.mesh.bounds().radius().max(1e-3) * 0.9).max(1e-2);
-                                }
-                            }
-                            m.invalidate();
-                        }
-                        cx.notify();
-                    })));
-            }
-        }
         // 形态键：每个键一条滑轨，点击设值 + 重置按钮。拖动用全窗口遮罩，
         // 避免指针离开细轨后丢失 move/up（见项目记忆的滑轨约束）。
         if !morph_names.is_empty() {
@@ -4341,6 +4414,7 @@ impl Root {
                 // 点画面就算「不要那个上拉列表了」（倍速 / 可视化样式都没有遮罩层）。
                 s.viewer.media.speed_menu = false;
                 s.viewer.media.viz_menu = false;
+                if let Some(m) = &mut s.viewer.media.model { m.clip_menu_open = false; }
                 if s.viewer.media.crop.is_some() {
                     s.viewer.media.crop_begin(e.position);
                 } else if s.viewer.media.pano_active() {
@@ -4682,6 +4756,7 @@ impl Root {
         }
         // 模型：视口右上角画 Blender 风格 Gizmo，替代侧栏那排视角文字按钮。
         if self.viewer.media.model.is_some() {
+            use crate::i18n::tr;
             let pal = self.pal();
             viewport = viewport.child(self.model_gizmo(cx));
             let m = self.viewer.media.model.as_ref().unwrap();
@@ -4692,10 +4767,9 @@ impl Root {
                     if let Some(m) = &mut s.viewer.media.model { m.show_info = !m.show_info; }
                     cx.stop_propagation(); cx.notify();
                 })).child(icon(if open { "eye" } else { "eye-off" },14.,0xe6ebf1));
-            let mut info = div().absolute().top(px(12.)).left(px(12.)).rounded(px(10.)).occlude()
+            let mut info = div().rounded(px(10.)).occlude()
                 .bg(rgba(0x000000a6)).text_color(rgb(0xd3d7dc)).text_size(px(10.5)).flex().flex_col();
             if open {
-                use crate::i18n::tr;
                 let b = m.mesh.bounds();
                 let [x,y,z] = b.size();
                 let stats = m.stats;
@@ -4712,7 +4786,77 @@ impl Root {
                     info = info.child(format!("{} · {fps} fps",tr("动画")));
                 }
             } else { info = info.p(px(2.)).child(eye); }
-            viewport = viewport.child(info);
+            // 视口左上角浮卡栈：基本信息在上，骨架层级在下；两张都可点眼睛收起/展开。
+            let mut cards = div().absolute().top(px(12.)).left(px(12.)).flex().flex_col().gap(px(8.)).items_start()
+                .child(info);
+            // 骨架层级：从右侧参数栏挪到视口左侧浮卡（和「基本信息」同款样式）。
+            let joint_names: Vec<String> = m.mesh.armature.as_ref()
+                .map(|a| a.nodes.iter().map(|n| if n.name.is_empty() { tr("（未命名）").to_string() } else { n.name.clone() }).collect())
+                .unwrap_or_default();
+            if !joint_names.is_empty() {
+                let joint_depths: Vec<usize> = {
+                    let a = m.mesh.armature.as_ref().unwrap();
+                    let mut d = vec![0usize; a.nodes.len()];
+                    for (i, n) in a.nodes.iter().enumerate() {
+                        d[i] = n.parent.map(|p| d.get(p).copied().unwrap_or(0) + 1).unwrap_or(0);
+                    }
+                    d
+                };
+                let selected_joint = m.selected_joint;
+                let skeleton_open = m.show_skeleton_list;
+                let skeleton_eye = div().id("model-skeleton-eye").size(px(22.)).rounded(px(8.)).cursor_pointer()
+                    .flex().items_center().justify_center().hover(|d| d.bg(rgba(0xffffff20)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|s, _, _, cx| {
+                        if let Some(m) = &mut s.viewer.media.model { m.show_skeleton_list = !m.show_skeleton_list; }
+                        cx.stop_propagation(); cx.notify();
+                    })).child(icon(if skeleton_open { "eye" } else { "eye-off" }, 14., 0xe6ebf1));
+                let mut card = div().rounded(px(10.)).occlude()
+                    .bg(rgba(0x000000a6)).text_color(rgb(0xd3d7dc)).text_size(px(10.5)).flex().flex_col();
+                if skeleton_open {
+                    card = card.w(px(204.)).px(px(10.)).pt(px(4.)).pb(px(6.))
+                        .child(div().flex().justify_between().items_center().text_color(rgb(0xffffff))
+                            .child(format!("{} ({})", tr("骨架层级"), joint_names.len()))
+                            .child(skeleton_eye));
+                    let list_h = ((joint_names.len() as f32) * 21. + 2.).min(300.);
+                    let mut list = div().id("model-skeleton-list").w_full().h(px(list_h))
+                        .overflow_y_scroll().flex().flex_col().gap(px(1.));
+                    for (index, name) in joint_names.iter().enumerate() {
+                        let indent = joint_depths.get(index).copied().unwrap_or(0).min(6);
+                        let active = selected_joint == Some(index);
+                        let color = if active { 0xf5c542 } else { 0xd3d7dc };
+                        let name = name.clone();
+                        list = list.child(
+                            div().id(("model-joint-row", index)).h(px(20.)).w_full().flex_shrink_0()
+                                .pl(px(4. + indent as f32 * 10.)).pr(px(4.))
+                                .flex().items_center().gap(px(4.)).rounded(px(4.)).cursor_pointer()
+                                .bg(if active { rgba(0xffffff1a) } else { rgba(0x00000000) })
+                                .hover(|s| s.bg(rgba(0xffffff16)))
+                                .text_size(px(10.5)).text_color(rgb(color))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    if let Some(m) = &mut s.viewer.media.model {
+                                        m.selected_joint = Some(index);
+                                        // 用当前姿态算该节点世界坐标并聚焦。
+                                        if let Some(a) = &m.mesh.armature {
+                                            let local = a.sample(m.clip_index, m.clip_time);
+                                            if let Some((pos, _, _)) = a.node_positions(&local).get(index) {
+                                                m.camera.target = *pos;
+                                                m.camera.distance = (m.mesh.bounds().radius().max(1e-3) * 0.9).max(1e-2);
+                                            }
+                                        }
+                                        m.invalidate();
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(name)),
+                        );
+                    }
+                    card = card.child(list);
+                } else {
+                    card = card.p(px(2.)).child(skeleton_eye);
+                }
+                cards = cards.child(card);
+            }
+            viewport = viewport.child(cards);
             if self.viewer.media.area().0 > 465. {
                 viewport = viewport.child(div().absolute().bottom(px(10.)).left(px(12.))
                     .rounded(px(11.)).px(px(9.)).py(px(4.)).bg(rgba((pal.card << 8) | 0xdc))

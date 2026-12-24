@@ -1546,7 +1546,7 @@ checksum = "e2931af7e13dc045d8e9d26afccc6fa115d64e115c9c84b1166288b46f6782c2"
 
 [[package]]
 name = "cubby-gpui"
-version = "0.1.352"
+version = "0.1.355"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1583,7 +1583,7 @@ dependencies = [
 
 [[package]]
 name = "cubby-setup"
-version = "0.1.352"
+version = "0.1.355"
 dependencies = [
  "flate2",
  "gpui",

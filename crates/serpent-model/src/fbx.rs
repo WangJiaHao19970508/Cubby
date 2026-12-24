@@ -6,7 +6,32 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::path::{Path, PathBuf};
 
+use crate::anim::{Armature, Clip, Mat4, Node, Skin, SkinWeight, Track, Transform};
 use crate::mesh::{Material, Mesh, Texture};
+
+#[repr(C)]
+struct RawNode {
+    translation: [f32; 3],
+    rotation: [f32; 4],
+    scale: [f32; 3],
+    parent: u32,
+    name: *const c_char,
+}
+
+#[repr(C)]
+struct RawJoint {
+    node: u32,
+    inverse_bind: [f32; 16],
+}
+
+#[repr(C)]
+struct RawClip {
+    name: *const c_char,
+    duration: f32,
+    fps: f32,
+    frame_count: u32,
+    samples: *mut f32,
+}
 
 #[repr(C)]
 struct RawMaterial {
@@ -40,6 +65,14 @@ struct RawResult {
     material_count: u32,
     textures: *mut RawTexture,
     texture_count: u32,
+    nodes: *mut RawNode,
+    node_count: u32,
+    joints: *mut RawJoint,
+    joint_count: u32,
+    skin_joints: *mut u32,
+    skin_weights: *mut f32,
+    clips: *mut RawClip,
+    clip_count: u32,
     owned_scene: *mut c_void,
 }
 
@@ -174,7 +207,216 @@ unsafe fn convert(raw: &RawResult, base_dir: Option<&Path>) -> Result<Mesh, Stri
     if mesh.positions.is_empty() {
         return Err("模型里没有顶点".to_string());
     }
+
+    mesh.armature = convert_armature(raw, vn)?;
     Ok(mesh)
+}
+
+/// 把桥接的骨架 / 蒙皮 / 动画转成格式无关的 `Armature`；静态模型返回 `None`。
+unsafe fn convert_armature(raw: &RawResult, vertex_count: usize) -> Result<Option<Armature>, String> {
+    let node_count = raw.node_count as usize;
+    let joint_count = raw.joint_count as usize;
+    let clip_count = raw.clip_count as usize;
+    if (node_count > 0 && raw.nodes.is_null())
+        || (joint_count > 0 && raw.joints.is_null())
+        || (clip_count > 0 && raw.clips.is_null())
+        || (joint_count > 0 && (raw.skin_joints.is_null() || raw.skin_weights.is_null()))
+    {
+        return Err("FBX 骨架数据指针与数量不一致".to_string());
+    }
+    // 桥接侧已经按场景实际规模分配；这里守住 FFI 边界，避免异常数据触发巨量分配。
+    if node_count > 1_000_000 || joint_count > 4_000_000 || clip_count > 10_000 {
+        return Err("FBX 骨架数据超出支持范围".to_string());
+    }
+    if node_count == 0 {
+        return Ok(None);
+    }
+
+    let raw_nodes = std::slice::from_raw_parts(raw.nodes, node_count);
+    let mut nodes = Vec::with_capacity(node_count);
+    for (index, node) in raw_nodes.iter().enumerate() {
+        if !node.translation.iter().all(|v| v.is_finite())
+            || !node.rotation.iter().all(|v| v.is_finite())
+            || !node.scale.iter().all(|v| v.is_finite())
+        {
+            return Err("FBX 骨架节点变换包含非有限数值".to_string());
+        }
+        let parent = if node.parent == u32::MAX {
+            None
+        } else if (node.parent as usize) < index {
+            Some(node.parent as usize)
+        } else {
+            return Err("FBX 骨架父节点顺序无效".to_string());
+        };
+        let name = if node.name.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(node.name).to_string_lossy().into_owned()
+        };
+        nodes.push(Node {
+            name,
+            parent,
+            transform: Transform {
+                translation: node.translation,
+                rotation: normalize_rotation(node.rotation),
+                scale: node.scale,
+            },
+        });
+    }
+
+    let mut skins = Vec::new();
+    let mut weights = Vec::new();
+    let mut vertex_skin = Vec::new();
+    if joint_count > 0
+        && !raw.joints.is_null()
+        && !raw.skin_joints.is_null()
+        && !raw.skin_weights.is_null()
+        && vertex_count > 0
+    {
+        let raw_joints = std::slice::from_raw_parts(raw.joints, joint_count);
+        let mut joints = Vec::with_capacity(joint_count);
+        let mut inverse_bind = Vec::with_capacity(joint_count);
+        for joint in raw_joints {
+            if joint.node as usize >= node_count {
+                return Err("FBX 蒙皮关节指向不存在的节点".to_string());
+            }
+            if !joint.inverse_bind.iter().all(|v| v.is_finite()) {
+                return Err("FBX 蒙皮矩阵包含非有限数值".to_string());
+            }
+            joints.push(joint.node as usize);
+            inverse_bind.push(Mat4(joint.inverse_bind));
+        }
+        let count = vertex_count
+            .checked_mul(4)
+            .ok_or_else(|| "FBX 蒙皮数据溢出".to_string())?;
+        let skin_joints = std::slice::from_raw_parts(raw.skin_joints, count);
+        let skin_weights = std::slice::from_raw_parts(raw.skin_weights, count);
+        weights.reserve(vertex_count);
+        vertex_skin.reserve(vertex_count);
+        for vertex in 0..vertex_count {
+            let mut weight = SkinWeight::default();
+            let mut any = false;
+            let mut total = 0.0f32;
+            for slot in 0..4 {
+                let joint = skin_joints[vertex * 4 + slot];
+                let value = skin_weights[vertex * 4 + slot];
+                if joint != u32::MAX && (joint as usize) < joint_count && value.is_finite() && value > 0.0 {
+                    weight.joints[slot] = joint;
+                    weight.weights[slot] = value;
+                    any = true;
+                    total += value;
+                }
+            }
+            if any && total > 1e-8 {
+                for value in &mut weight.weights {
+                    *value /= total;
+                }
+            } else {
+                weight = SkinWeight::default();
+                any = false;
+            }
+            weights.push(weight);
+            vertex_skin.push(if any { 0 } else { u32::MAX });
+        }
+        skins.push(Skin { joints, inverse_bind });
+    }
+
+    let mut clips = Vec::new();
+    if clip_count > 0 && !raw.clips.is_null() {
+        let raw_clips = std::slice::from_raw_parts(raw.clips, clip_count);
+        for raw_clip in raw_clips {
+            let frame_count = raw_clip.frame_count as usize;
+            if frame_count < 2 || raw_clip.samples.is_null() {
+                continue;
+            }
+            if !raw_clip.duration.is_finite() || raw_clip.duration <= 0.0 {
+                continue;
+            }
+            let sample_len = frame_count
+                .checked_mul(node_count)
+                .and_then(|v| v.checked_mul(10))
+                .ok_or_else(|| "FBX 动画采样数量溢出".to_string())?;
+            let samples = std::slice::from_raw_parts(raw_clip.samples, sample_len);
+            let duration = raw_clip.duration;
+            let name = if raw_clip.name.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(raw_clip.name).to_string_lossy().into_owned()
+            };
+            let mut tracks = Vec::new();
+            for (node_index, node) in nodes.iter().enumerate() {
+                let rest = &node.transform;
+                let mut translation_changed = false;
+                let mut rotation_changed = false;
+                let mut scale_changed = false;
+                let mut translation_frames = Vec::with_capacity(frame_count);
+                let mut rotation_frames = Vec::with_capacity(frame_count);
+                let mut scale_frames = Vec::with_capacity(frame_count);
+                for frame in 0..frame_count {
+                    let base = (frame * node_count + node_index) * 10;
+                    let translation = [samples[base], samples[base + 1], samples[base + 2]];
+                    let rotation = normalize_rotation([
+                        samples[base + 3],
+                        samples[base + 4],
+                        samples[base + 5],
+                        samples[base + 6],
+                    ]);
+                    let scale = [samples[base + 7], samples[base + 8], samples[base + 9]];
+                    if !vec3_near(translation, rest.translation) {
+                        translation_changed = true;
+                    }
+                    let dot = (rotation[0] * rest.rotation[0]
+                        + rotation[1] * rest.rotation[1]
+                        + rotation[2] * rest.rotation[2]
+                        + rotation[3] * rest.rotation[3])
+                        .abs();
+                    if 1.0 - dot > 1e-5 {
+                        rotation_changed = true;
+                    }
+                    if !vec3_near(scale, rest.scale) {
+                        scale_changed = true;
+                    }
+                    let time = duration * frame as f32 / (frame_count - 1) as f32;
+                    translation_frames.push((time, translation));
+                    rotation_frames.push((time, rotation));
+                    scale_frames.push((time, scale));
+                }
+                if translation_changed {
+                    tracks.push(Track::Translation { node: node_index, frames: translation_frames });
+                }
+                if rotation_changed {
+                    tracks.push(Track::Rotation { node: node_index, frames: rotation_frames });
+                }
+                if scale_changed {
+                    tracks.push(Track::Scale { node: node_index, frames: scale_frames });
+                }
+            }
+            if tracks.is_empty() {
+                continue;
+            }
+            let fps = if raw_clip.fps.is_finite() && raw_clip.fps >= 0.5 {
+                Some(raw_clip.fps)
+            } else {
+                None
+            };
+            clips.push(Clip { name, duration, tracks, fps });
+        }
+    }
+
+    Ok(Some(Armature { nodes, skins, weights, vertex_skin, clips }))
+}
+
+fn normalize_rotation(q: [f32; 4]) -> [f32; 4] {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if !len.is_finite() || len <= 1e-8 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    }
+}
+
+fn vec3_near(a: [f32; 3], b: [f32; 3]) -> bool {
+    (a[0] - b[0]).abs() <= 1e-5 && (a[1] - b[1]).abs() <= 1e-5 && (a[2] - b[2]).abs() <= 1e-5
 }
 
 unsafe fn decode_texture(raw: &RawTexture, base_dir: Option<&Path>) -> Option<Texture> {
